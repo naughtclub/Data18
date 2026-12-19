@@ -9,12 +9,12 @@ on:
         description: "Inspect page 1 + 1 scene without writing to Supabase"
         required: false
         type: boolean
-        default: true
+        default: false
       dry_run:
         description: "Parse new scenes without writing to Supabase"
         required: false
         type: boolean
-        default: true
+        default: false
       max_pages:
         description: "Max listing pages to scan"
         required: false
