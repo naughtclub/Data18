@@ -312,21 +312,29 @@ def pick_scene_posters(
         path = urlparse(u).path
         return any(re.search(rf"(?<!\d){re.escape(k)}(?!\d)", path) for k in id_keys)
 
+    def thumb_rank(u: str) -> int:
+        m = re.search(r"/media/t/(\d+)/", urlparse(u).path.lower())
+        return int(m.group(1)) if m else 0
+
     id_media = [u for u in media_imgs if matches_id(u)]
     pool = id_media or media_imgs
 
-    thumbs = [u for u in pool if "/media/t/" in urlparse(u).path.lower()]
+    thumbs = sorted(
+        [u for u in pool if "/media/t/" in urlparse(u).path.lower()],
+        key=thumb_rank,
+        reverse=True,
+    )
     fulls = [u for u in pool if "/media/t/" not in urlparse(u).path.lower()]
 
     valid_fallback = fallback_poster if fallback_poster and is_scene_media_url(fallback_poster) else None
-    poster_url = valid_fallback or (thumbs[0] if thumbs else None) or (fulls[0] if fulls else None)
-    hd_poster_url = (fulls[0] if fulls else None) or poster_url
+    if valid_fallback and "/media/t/" not in urlparse(valid_fallback).path.lower() and not fulls:
+        fulls.append(valid_fallback)
 
-    if not poster_url and fallback_poster and is_usable_image_url(fallback_poster):
-        poster_url = fallback_poster
-    if not hd_poster_url:
-        hd_poster_url = poster_url
-    return poster_url, hd_poster_url
+    best = (fulls[0] if fulls else None) or (thumbs[0] if thumbs else None) or valid_fallback
+    if not best and fallback_poster and is_usable_image_url(fallback_poster):
+        best = fallback_poster
+
+    return best, best
 
 
 def is_performer_profile_href(href: str) -> bool:
