@@ -793,24 +793,6 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
 
     return len(items)
 
-    url = f"{SUPABASE_URL}/rest/v1/scenes?on_conflict=scene_id"
-    headers = {"Prefer": "resolution=merge-duplicates,return=minimal"}
-
-for i in range(0, len(items), BATCH_SIZE):
-        chunk = items[i : i + BATCH_SIZE]
-        for attempt in range(1, 4):
-            res = sb.post(url, headers=headers, json=chunk, timeout=REQUEST_TIMEOUT)
-            if res.status_code in {429, 500, 502, 503, 504} and attempt < 3:
-                wait = attempt * 3
-                print(f"[warn] Supabase HTTP {res.status_code}; retrying in {wait}s...")
-                time.sleep(wait)
-                continue
-            if res.status_code >= 400:
-                print(f"[error] Supabase HTTP {res.status_code}: {res.text[:1000]}")
-            res.raise_for_status()
-            break
-        print(f"[upsert] Sent batch {i // BATCH_SIZE + 1} ({len(chunk)} row(s))")
-
 
 def _inspect_listing_source(scraper: requests.Session, url: str) -> tuple[str, BeautifulSoup, list[dict[str, Any]]]:
     status, final_url, html_text = fetch_html(scraper, url)
