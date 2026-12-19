@@ -106,6 +106,25 @@ LABEL_FIELD_MAP = {
 
 def make_supabase_session() -> requests.Session:
     """Dedicated non-browser session for Supabase (avoids 401 on sb_secret_ keys)."""
+    if SUPABASE_SECRET_KEY.startswith("sb_publishable_"):
+        raise RuntimeError(
+            "SUPABASE_SECRET_KEY is a publishable key (sb_publishable_...). "
+            "Use the Secret key (sb_secret_...) or legacy service_role key."
+        )
+    if SUPABASE_SECRET_KEY.startswith("eyJ") and SUPABASE_SECRET_KEY.count(".") == 2:
+        import base64
+        payload_b64 = SUPABASE_SECRET_KEY.split(".")[1]
+        payload_b64 += "=" * (-len(payload_b64) % 4)
+        try:
+            role = json.loads(base64.urlsafe_b64decode(payload_b64)).get("role")
+        except Exception:
+            role = None
+        if role == "anon":
+            raise RuntimeError(
+                "SUPABASE_SECRET_KEY is a legacy anon key (role=anon). "
+                "Use the Secret key (sb_secret_...) or legacy service_role key."
+            )
+
     session = requests.Session()
     headers = {
         "apikey": SUPABASE_SECRET_KEY,
@@ -115,22 +134,6 @@ def make_supabase_session() -> requests.Session:
     if not SUPABASE_SECRET_KEY.startswith("sb_"):
         headers["Authorization"] = f"Bearer {SUPABASE_SECRET_KEY}"
     session.headers.update(headers)
-    return session
-
-
-def make_scraper_session() -> requests.Session:
-    """Separate browser-like session strictly for scraping Data18 pages."""
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.data18.com/",
-    })
     return session
 
 
@@ -782,6 +785,9 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
                 print(f"[warn] Supabase HTTP {res.status_code}; retrying in {wait}s...")
                 time.sleep(wait)
                 continue
+                if res.status_code >= 400:
+            print(f"[error] Supabase HTTP {res.status_code}: {res.text[:1000]}")
+        res.raise_for_status()
             res.raise_for_status()
             break
         print(f"[upsert] Sent batch {i // BATCH_SIZE + 1} ({len(chunk)} row(s))")
