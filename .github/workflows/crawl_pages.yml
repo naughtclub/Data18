@@ -1,0 +1,46 @@
+name: Crawl Older Data18 Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_page:
+        description: "First Data18 listing page to crawl"
+        default: "2"
+      max_pages:
+        description: "Number of pages to crawl in this run"
+        default: "5"
+      max_scenes:
+        description: "Max new scenes to scrape in this run"
+        default: "150"
+      detail_delay_sec:
+        description: "Seconds between scene detail fetches"
+        default: "1.5"
+      listing_page_template:
+        description: "Optional URL pattern with {page} if ?page=2 repeats page 1"
+        default: ""
+      dry_run:
+        description: "Preview without writing to Supabase"
+        type: boolean
+        default: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Crawl older pages
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          START_PAGE: ${{ inputs.start_page }}
+          MAX_PAGES: ${{ inputs.max_pages }}
+          MAX_SCENES_PER_RUN: ${{ inputs.max_scenes }}
+          DETAIL_DELAY_SEC: ${{ inputs.detail_delay_sec }}
+          PAGE_DELAY_SEC: "2.5"
+          LISTING_PAGE_TEMPLATE: ${{ inputs.listing_page_template }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: python scripts/crawl_pages.py
