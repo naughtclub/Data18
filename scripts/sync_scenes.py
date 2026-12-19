@@ -17,8 +17,6 @@ SUPABASE_SECRET_KEY = os.environ["SUPABASE_SECRET_KEY"].strip()
 AGE_GATE_URL = "https://www.data18.com/sys/captcha"
 FALLBACK_LOAD_URL = "https://www.data18.com/sys/load/pages/1/1/0/index/null/1/0"
 LISTING_URL = os.environ.get("LISTING_URL", "https://www.data18.com/scenes").strip()
-# Supports placeholders like {page} if your target uses a custom paging URL;
-# otherwise appends ?page=<n> for page >= 2.
 LISTING_PAGE_TEMPLATE = os.environ.get("LISTING_PAGE_TEMPLATE", "").strip()
 SCENE_URL_REGEX = re.compile(
     os.environ.get(
@@ -32,7 +30,7 @@ MAX_PAGES = max(1, int(os.environ.get("MAX_PAGES", "3")))
 MAX_SCENES_PER_RUN = max(1, int(os.environ.get("MAX_SCENES_PER_RUN", "30")))
 BATCH_SIZE = max(1, int(os.environ.get("BATCH_SIZE", "100")))
 PAGE_DELAY_SEC = float(os.environ.get("PAGE_DELAY_SEC", "2.0"))
-DETAIL_DELAY_SEC = float(os.environ.get("DETAIL_DELAY_SEC", "1.5"))
+DETAIL_DELAY_SEC = float(os.environ.get("DETAIL_DELAY_SEC", "1.0"))
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
 INSPECT_ONLY = os.environ.get("INSPECT_ONLY", "false").strip().lower() in {"1", "true", "yes"}
 
@@ -57,8 +55,7 @@ SCENE_COLUMNS = (
 )
 
 BAD_SUBPATH_WORDS = ("/gallery", "/images", "/reviews", "/comments", "/forum", "/cast", "/edit")
-BAD_IMG_WORDS = ("logo", "favicon", "avatar", "placeholder", "banner", "sprite", "1x1")
-# Removed bare "captcha" so unlocked pages referencing /sys/captcha don't false-positive.
+BAD_IMG_WORDS = ("logo", "favicon", "avatar", "placeholder", "banner", "sprite", "1x1", "icon-", "close_")
 BOT_MARKERS = (
     "just a moment",
     "cf-browser-verification",
@@ -67,10 +64,17 @@ BOT_MARKERS = (
     "adults only! (+18)",
 )
 
+DATE_REGEX = re.compile(
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b|\b\d{4}-\d{2}-\d{2}\b",
+    re.IGNORECASE,
+)
+
 DATE_FORMATS = (
     "%Y-%m-%d",
     "%B %d, %Y",
     "%b %d, %Y",
+    "%B %d %Y",
+    "%b %d %Y",
     "%d %B %Y",
     "%d %b %Y",
     "%m/%d/%Y",
@@ -225,13 +229,16 @@ def parse_date(raw: Any) -> str | None:
     text = clean_text(raw)
     if not text:
         return None
-    iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+    m = DATE_REGEX.search(text)
+    candidate = m.group(0) if m else text
+    iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", candidate)
     if iso_match:
         return iso_match.group(1)
-    text_clean = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", text, flags=re.IGNORECASE)
+    candidate = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", candidate, flags=re.IGNORECASE)
+    candidate = re.sub(r"\b([A-Za-z]{3})\.\s+", r"\1 ", candidate)
     for fmt in DATE_FORMATS:
         try:
-            return datetime.strptime(text_clean, fmt).strftime("%Y-%m-%d")
+            return datetime.strptime(candidate, fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
     return None
@@ -260,12 +267,113 @@ def is_usable_image_url(url: str) -> bool:
     return url.startswith(("http://", "https://"))
 
 
+def is_scene_media_url(url: str) -> bool:
+    if not is_usable_image_url(url):
+        return False
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    path = parsed.path.lower()
+    if "dt18.com" not in host:
+        return False
+    if "/images/" in path or "/static/" in path:
+        return False
+    return "/media/" in path and "/scenes/" in path
+
+
+def pick_scene_posters(
+    page_imgs: list[str],
+    scene_id: str,
+    fallback_poster: str | None = None,
+) -> tuple[str | None, str | None]:
+    media_imgs = [u for u in dedupe_strings(page_imgs) if is_scene_media_url(u)]
+
+    # Data18 7-digit IDs (e.g., 3138053) often use the last 6 digits (138053) in CDN paths.
+    id_keys = [scene_id]
+    if len(scene_id) > 6:
+        id_keys.append(scene_id[-6:])
+
+    def matches_id(u: str) -> bool:
+        path = urlparse(u).path
+        return any(re.search(rf"(?<!\d){re.escape(k)}(?!\d)", path) for k in id_keys)
+
+    id_media = [u for u in media_imgs if matches_id(u)]
+    pool = id_media or media_imgs
+
+    thumbs = [u for u in pool if "/media/t/" in urlparse(u).path.lower()]
+    fulls = [u for u in pool if "/media/t/" not in urlparse(u).path.lower()]
+
+    valid_fallback = fallback_poster if fallback_poster and is_scene_media_url(fallback_poster) else None
+    poster_url = valid_fallback or (thumbs[0] if thumbs else None) or (fulls[0] if fulls else None)
+    hd_poster_url = (fulls[0] if fulls else None) or poster_url
+
+    if not poster_url and fallback_poster and is_usable_image_url(fallback_poster):
+        poster_url = fallback_poster
+    if not hd_poster_url:
+        hd_poster_url = poster_url
+    return poster_url, hd_poster_url
+
+
+def is_performer_profile_href(href: str) -> bool:
+    path = urlparse(href).path.lower().rstrip("/")
+    return bool(re.match(r"^/(?:name|pornstars|models|performers)/[^/]+$", path))
+
+
+def is_clean_cast_name(name: str) -> bool:
+    cleaned = clean_text(name)
+    low = cleaned.lower()
+    if len(low) < 2 or len(low) > 50:
+        return False
+    if re.search(r"\[\d+\]$", low):
+        return False
+    if low in {"all scenes", "scenes", "movies", "view all", "more", "cast"} or low.startswith("all scenes"):
+        return False
+    return True
+
+
+def is_single_segment_path(href: str, prefix: str) -> bool:
+    path = urlparse(href).path.lower().rstrip("/")
+    return bool(re.match(rf"^/{prefix}/[^/]+$", path))
+
+
+def parse_card_cast_studio(card: Any, card_text: str) -> tuple[list[str], str | None, str | None, str | None]:
+    cast: list[str] = []
+    studio: str | None = None
+    site: str | None = None
+    network: str | None = None
+
+    m_cast = re.search(
+        r"\bCast:\s*(.+?)(?=\s+(?:Studio|Site|Series|Webserie|Network|Tags|Length|Date)\s*:|$)",
+        card_text,
+        re.IGNORECASE,
+    )
+    if m_cast:
+        parts = [p.strip() for p in m_cast.group(1).split(",")]
+        cast.extend(p for p in parts if is_clean_cast_name(p))
+
+    for a in card.find_all("a", href=True):
+        href = a["href"]
+        txt = clean_text(a.get_text(" ", strip=True))
+        if is_performer_profile_href(href) and is_clean_cast_name(txt):
+            cast.append(txt)
+        elif not studio and is_single_segment_path(href, "studios") and txt:
+            studio = txt
+        elif not site and is_single_segment_path(href, "sites") and txt:
+            site = txt
+        elif not network and is_single_segment_path(href, "networks") and txt:
+            network = txt
+
+    return dedupe_strings(cast), studio, site, network
+
+
 def extract_list_id_near(tag: Any) -> int | None:
-    """Best-effort extraction of Data18's #<list_id> label within the same scene card."""
     cur = tag
     for _ in range(5):
         if cur is None or getattr(cur, "name", None) in {"body", "html", "[document]"}:
             break
+        el_id = str(cur.get("id") or "")
+        m_id = re.match(r"^item(\d+)$", el_id)
+        if m_id:
+            return int(m_id.group(1))
         text = clean_text(cur.get_text(" ", strip=True))
         if len(text) > 500:
             break
@@ -274,6 +382,136 @@ def extract_list_id_near(tag: Any) -> int | None:
             return int(m.group(1))
         cur = cur.parent
     return None
+
+
+def parse_listing_candidates(html_text: str, base_url: str) -> list[dict[str, Any]]:
+    """Parse Data18 <div id='itemNNNNNN'> scene cards first, with generic link fallback."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    seen_ids: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+
+    cards = soup.find_all("div", id=re.compile(r"^item\d+$"))
+    if cards:
+        for card in cards:
+            list_id = int(card["id"][4:])
+            best_a = None
+            best_score = -1
+            best_match = None
+            best_url = ""
+
+            for a in card.find_all("a", href=True):
+                href = a["href"].strip()
+                if not href or href.startswith(("#", "javascript:", "mailto:")):
+                    continue
+                abs_url = urljoin(base_url, href)
+                parsed = urlparse(abs_url)
+                if "data18.com" not in parsed.netloc.lower():
+                    continue
+                if any(bad in parsed.path.lower() for bad in BAD_SUBPATH_WORDS):
+                    continue
+                match = SCENE_URL_REGEX.search(parsed.path)
+                if not match:
+                    continue
+
+                # Strongly prefer the real card link (no #trailer / #image fragment) and one with an <img>
+                score = 0
+                if not parsed.fragment:
+                    score += 10
+                if a.find("img"):
+                    score += 5
+                t_low = clean_text(a.get("title") or "").lower()
+                if t_low and "trailer" not in t_low and "pictures/videostills" not in t_low:
+                    score += 2
+
+                if score > best_score:
+                    best_score = score
+                    best_a = a
+                    best_match = match
+                    best_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+            if not best_a or not best_match:
+                continue
+
+            scene_id = best_match.group(1)
+            if scene_id in seen_ids:
+                continue
+            seen_ids.add(scene_id)
+
+            img = best_a.find("img")
+            fallback_img = ""
+            if img:
+                src = (img.get("data-src") or img.get("src") or "").strip()
+                if src:
+                    full_img = urljoin(base_url, src)
+                    if is_usable_image_url(full_img):
+                        fallback_img = full_img
+
+            card_text = clean_text(card.get_text(" ", strip=True))
+            raw_title = best_a.get("title") or (img.get("alt") if img else "") or best_a.get_text(" ", strip=True)
+            fallback_title = clean_title(raw_title)
+            if fallback_title.lower() in {"play scene trailer", ""}:
+                fallback_title = ""
+
+            card_date = parse_date(card_text)
+            card_cast, card_studio, card_site, card_network = parse_card_cast_studio(card, card_text)
+
+            candidates.append({
+                "scene_id": scene_id,
+                "list_id": list_id,
+                "release_date": card_date,
+                "data18_url": best_url,
+                "fallback_title": fallback_title or None,
+                "fallback_poster": fallback_img or None,
+                "fallback_cast": card_cast,
+                "fallback_studio": card_studio,
+                "fallback_site": card_site,
+                "fallback_network": card_network,
+            })
+        return candidates
+
+    # Generic fallback if listing HTML doesn't use div#itemNNNNNN
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        abs_url = urljoin(base_url, href)
+        parsed = urlparse(abs_url)
+        if "data18.com" not in parsed.netloc.lower():
+            continue
+        if parsed.fragment in {"trailer"} or parsed.fragment.startswith("image"):
+            continue
+        if any(bad in parsed.path.lower() for bad in BAD_SUBPATH_WORDS):
+            continue
+        match = SCENE_URL_REGEX.search(parsed.path)
+        if not match:
+            continue
+        scene_id = match.group(1)
+        if scene_id in seen_ids:
+            continue
+        seen_ids.add(scene_id)
+
+        img = a.find("img")
+        fallback_img = ""
+        if img:
+            src = (img.get("data-src") or img.get("src") or "").strip()
+            if src:
+                full_img = urljoin(base_url, src)
+                if is_usable_image_url(full_img):
+                    fallback_img = full_img
+
+        candidates.append({
+            "scene_id": scene_id,
+            "list_id": extract_list_id_near(a),
+            "release_date": None,
+            "data18_url": f"{parsed.scheme}://{parsed.netloc}{parsed.path}",
+            "fallback_title": clean_title(a.get("title") or (img.get("alt") if img else "") or a.get_text(" ", strip=True)) or None,
+            "fallback_poster": fallback_img or None,
+            "fallback_cast": [],
+            "fallback_studio": None,
+            "fallback_site": None,
+            "fallback_network": None,
+        })
+    return candidates
 
 
 def extract_json_ld_objects(soup: BeautifulSoup) -> list[dict[str, Any]]:
@@ -299,55 +537,7 @@ def extract_json_ld_objects(soup: BeautifulSoup) -> list[dict[str, Any]]:
     return objs
 
 
-def parse_listing_candidates(html_text: str, base_url: str) -> list[dict[str, Any]]:
-    """Extract ordered, unique scene links + card list_id/title/poster from a listing page."""
-    soup = BeautifulSoup(html_text, "html.parser")
-    seen_ids: set[str] = set()
-    candidates: list[dict[str, Any]] = []
-
-    for a in soup.find_all("a", href=True):
-        href = a["href"].strip()
-        if not href or href.startswith(("#", "javascript:", "mailto:")):
-            continue
-        abs_url = urljoin(base_url, href)
-        parsed = urlparse(abs_url)
-        if "data18.com" not in parsed.netloc.lower():
-            continue
-        path_low = parsed.path.lower()
-        if any(bad in path_low for bad in BAD_SUBPATH_WORDS):
-            continue
-
-        match = SCENE_URL_REGEX.search(parsed.path)
-        if not match:
-            continue
-        scene_id = match.group(1)
-        if scene_id in seen_ids:
-            continue
-
-        seen_ids.add(scene_id)
-        img = a.find("img")
-        fallback_img = ""
-        if img:
-            src = (img.get("data-src") or img.get("src") or "").strip()
-            if src:
-                full_img = urljoin(base_url, src)
-                if is_usable_image_url(full_img):
-                    fallback_img = full_img
-
-        fallback_title = clean_title(a.get("title") or (img.get("alt") if img else "") or a.get_text(" ", strip=True))
-        candidates.append({
-            "scene_id": scene_id,
-            "list_id": extract_list_id_near(a),
-            "data18_url": abs_url.split("#")[0].split("?")[0],
-            "fallback_title": fallback_title or None,
-            "fallback_poster": fallback_img or None,
-        })
-
-    return candidates
-
-
 def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
-    """Generic label:value scanner for table rows, dl/dt/dd, and bold inline labels."""
     found: dict[str, Any] = {}
 
     def record(label_raw: str, container: Any) -> None:
@@ -356,17 +546,10 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
         if not field or not container:
             return
         if field == "cast_names":
-            links = [a.get_text(" ", strip=True) for a in container.find_all("a")]
+            links = [a.get_text(" ", strip=True) for a in container.find_all("a") if is_performer_profile_href(a.get("href") or "")]
             if links:
-                found[field] = dedupe_strings(links)
-            else:
-                text = clean_text(container.get_text(" ", strip=True))
-                text = re.sub(rf"^{re.escape(label_raw)}\s*", "", text, flags=re.IGNORECASE)
-                parts = [p.strip() for p in re.split(r",|/", text) if p.strip()]
-                if parts:
-                    found[field] = dedupe_strings(parts)
+                found[field] = dedupe_strings([n for n in links if is_clean_cast_name(n)])
             return
-
         if field in found and found[field]:
             return
         if field == "release_date":
@@ -405,7 +588,6 @@ def fetch_scene_detail(
     candidate: dict[str, Any],
     include_samples: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Fetch and parse one scene page into public.scenes fields + debug info."""
     url = candidate["data18_url"]
     scene_id = candidate["scene_id"]
     status, final_url, html_text = fetch_html(scraper, url)
@@ -423,16 +605,15 @@ def fetch_scene_detail(
     labeled = parse_labeled_metadata(soup)
 
     title = ""
-    release_date = None
-    images: list[str] = []
-    cast_names: list[str] = []
-    studio = labeled.get("studio")
-    site = labeled.get("site")
+    release_date = candidate.get("release_date") or labeled.get("release_date")
+    ld_images: list[str] = []
+    cast_names: list[str] = list(candidate.get("fallback_cast") or [])
+    studio = labeled.get("studio") or candidate.get("fallback_studio")
+    site = labeled.get("site") or candidate.get("fallback_site")
     webserie = labeled.get("webserie")
-    network = labeled.get("network")
+    network = labeled.get("network") or candidate.get("fallback_network")
     media_group = labeled.get("media_group")
 
-    # 1. JSON-LD (preferred when present)
     for obj in ld_objs:
         t = obj.get("@type")
         types = t if isinstance(t, list) else [t]
@@ -446,15 +627,7 @@ def fetch_scene_detail(
         for img_key in ("image", "thumbnailUrl"):
             val = obj.get(img_key)
             if isinstance(val, str):
-                images.append(urljoin(final_url, val))
-            elif isinstance(val, list):
-                for entry in val:
-                    if isinstance(entry, str):
-                        images.append(urljoin(final_url, entry))
-                    elif isinstance(entry, dict) and entry.get("url"):
-                        images.append(urljoin(final_url, str(entry["url"])))
-            elif isinstance(val, dict) and val.get("url"):
-                images.append(urljoin(final_url, str(val["url"])))
+                ld_images.append(urljoin(final_url, val))
         actors = obj.get("actor")
         if actors:
             items = actors if isinstance(actors, list) else [actors]
@@ -463,12 +636,7 @@ def fetch_scene_detail(
                     cast_names.append(str(actor["name"]))
                 elif isinstance(actor, str):
                     cast_names.append(actor)
-        if not studio:
-            prod = obj.get("productionCompany") or obj.get("publisher")
-            if isinstance(prod, dict) and prod.get("name"):
-                studio = clean_text(prod["name"])
 
-    # 2. OpenGraph / HTML heading fallbacks
     def meta_content(attr: str, val: str) -> str:
         el = soup.find("meta", attrs={attr: val})
         return clean_text(el.get("content")) if el and el.get("content") else ""
@@ -478,51 +646,31 @@ def fetch_scene_detail(
         title = (
             clean_title(h1.get_text(" ", strip=True) if h1 else "")
             or clean_title(meta_content("property", "og:title"))
-            or clean_title(soup.title.get_text(" ", strip=True) if soup.title else "")
+            or clean_title(re.sub(r"\(\d{4}\)\s*\|.*$", "", soup.title.get_text(" ", strip=True) if soup.title else ""))
             or clean_title(candidate.get("fallback_title") or "")
         )
 
     if not release_date:
         release_date = (
-            labeled.get("release_date")
-            or parse_date(meta_content("property", "article:published_time"))
+            parse_date(meta_content("property", "article:published_time"))
             or parse_date(meta_content("itemprop", "datePublished"))
         )
 
+    # Collect scene media images strictly from /media/.../scenes/ paths (never /images/ UI icons)
+    page_imgs: list[str] = list(ld_images)
     og_img = meta_content("property", "og:image")
     if og_img:
-        images.append(urljoin(final_url, og_img))
-    if candidate.get("fallback_poster"):
-        images.append(candidate["fallback_poster"])
-
-    # Also inspect raw <img> tags on the page so dt18.com posters are collected in inspect mode
-    page_dt18_imgs: list[str] = []
+        page_imgs.append(urljoin(final_url, og_img))
     for img in soup.find_all("img"):
         src = (img.get("data-src") or img.get("src") or "").strip()
         if not src:
             continue
-        full_img = urljoin(final_url, src)
-        if is_usable_image_url(full_img) and "dt18.com" in urlparse(full_img).netloc.lower():
-            page_dt18_imgs.append(full_img)
-    page_dt18_imgs = dedupe_strings(page_dt18_imgs)
+        page_imgs.append(urljoin(final_url, src))
 
-    images = [u for u in dedupe_strings(images) if is_usable_image_url(u)]
-    dt18_imgs = [u for u in images if "dt18.com" in urlparse(u).netloc.lower()]
-    chosen_imgs = dt18_imgs or page_dt18_imgs or images
-    poster_url = chosen_imgs[0] if chosen_imgs else None
-    hd_poster_url = chosen_imgs[1] if len(chosen_imgs) > 1 else poster_url
+    poster_url, hd_poster_url = pick_scene_posters(page_imgs, scene_id, candidate.get("fallback_poster"))
 
-    # 3. Cast / org link fallbacks
-    if not cast_names and labeled.get("cast_names"):
-        cast_names = labeled["cast_names"]
-    if not cast_names:
-        for a in soup.find_all("a", href=True):
-            href = a["href"].lower()
-            if any(p in href for p in ("/name/", "/pornstars/", "/models/", "/performers/")):
-                name = clean_text(a.get_text(" ", strip=True))
-                if 2 <= len(name) <= 50:
-                    cast_names.append(name)
-    cast_names = dedupe_strings(cast_names)
+    if labeled.get("cast_names"):
+        cast_names.extend(labeled["cast_names"])
 
     org_samples: list[dict[str, str]] = []
     for a in soup.find_all("a", href=True):
@@ -531,20 +679,26 @@ def fetch_scene_detail(
         txt = clean_text(a.get_text(" ", strip=True))
         if not txt or len(txt) > 80:
             continue
-        if not studio and "/studios/" in href_low:
+        if is_performer_profile_href(href) and is_clean_cast_name(txt):
+            cast_names.append(txt)
+        elif not studio and is_single_segment_path(href, "studios"):
             studio = txt
-        elif not site and "/sites/" in href_low:
+        elif not site and is_single_segment_path(href, "sites"):
             site = txt
-        elif not webserie and ("/webseries/" in href_low or "/series/" in href_low):
-            webserie = txt
-        elif not network and "/networks/" in href_low:
+        elif not webserie and (is_single_segment_path(href, "webseries") or is_single_segment_path(href, "series")):
+            if not re.match(r"^\d+\s+movies?$", txt, re.I):
+                webserie = txt
+        elif not network and is_single_segment_path(href, "networks"):
             network = txt
+
         if include_samples and any(
             k in href_low
             for k in ("/studio", "/site", "/webserie", "/series", "/network", "/group", "/name/", "/pornstar")
         ):
             if len(org_samples) < 20:
                 org_samples.append({"text": txt, "href": href})
+
+    cast_names = dedupe_strings([n for n in cast_names if is_clean_cast_name(n)])
 
     row = {
         "scene_id": scene_id,
@@ -564,14 +718,10 @@ def fetch_scene_detail(
     debug: dict[str, Any] = {
         "http_status": status,
         "page_title": clean_text(soup.title.get_text(" ", strip=True) if soup.title else ""),
-        "json_ld_count": len(ld_objs),
-        "labeled_keys": sorted(labeled.keys()),
-        "image_candidates": len(images),
+        "scene_media_imgs": [u for u in dedupe_strings(page_imgs) if is_scene_media_url(u)][:6],
     }
     if include_samples:
-        debug["sample_dt18_imgs"] = page_dt18_imgs[:8]
         debug["sample_org_and_cast_links"] = org_samples
-        debug["body_text_sample"] = clean_text(soup.body.get_text(" ", strip=True) if soup.body else "")[:1200]
     return row, debug
 
 
@@ -653,17 +803,8 @@ def _inspect_listing_source(scraper: requests.Session, url: str) -> tuple[str, B
 
 
 def run_inspect(scraper: requests.Session) -> int:
-    # 1. Fetch LISTING_URL (auto-passes /sys/captcha on 403)
     final_url, soup, candidates = _inspect_listing_source(scraper, build_listing_url(1))
-
-    # 2. If /scenes didn't yield matches, also inspect the homepage and /sys/load/pages endpoint
     if not candidates:
-        sample_links = [
-            a["href"] for a in soup.find_all("a", href=True)
-            if not a["href"].startswith(("#", "javascript:"))
-        ][:30]
-        print(f"[inspect] Sample hrefs on {final_url}: {json.dumps(sample_links, indent=2)}")
-
         for alt_url in ("https://www.data18.com/", FALLBACK_LOAD_URL):
             if alt_url.rstrip("/") == final_url.rstrip("/"):
                 continue
@@ -672,35 +813,25 @@ def run_inspect(scraper: requests.Session) -> int:
                 break
 
     if not candidates:
-        body_snippet = clean_text(soup.body.get_text(" ", strip=True) if soup.body else "")
-        print(f"[inspect:body_snippet] {body_snippet[:1000]}")
         return 1
 
     print("[inspect:top_candidates]")
     for c in candidates[:5]:
-        print(f"  - scene_id={c['scene_id']} list_id={c['list_id']} url={c['data18_url']} title={c['fallback_title']!r}")
+        print(
+            f"  - scene_id={c['scene_id']} list_id={c['list_id']} date={c['release_date']} "
+            f"title={c['fallback_title']!r} poster={c['fallback_poster']!r}"
+        )
 
-    # Print HTML around the first candidate so we can confirm exact card markup & selectors
-    first_href_part = urlparse(candidates[0]["data18_url"]).path
-    first_a = soup.find("a", href=lambda h: h and first_href_part in h)
-    if first_a:
-        card = first_a.parent
-        for _ in range(2):
-            if card and card.parent and card.parent.name not in {"body", "html"} and len(str(card.parent)) < 2500:
-                card = card.parent
-        print(f"[inspect:first_card_html]\n{str(card)[:1500]}")
+    # Check whether ?page=2 advances to older scenes or repeats page 1
+    p2_url = build_listing_url(2)
+    _, _, p2_candidates = _inspect_listing_source(scraper, p2_url)
+    if p2_candidates:
+        same_top = p2_candidates[0]["scene_id"] == candidates[0]["scene_id"]
+        print(
+            f"[inspect:page2] top_scene_id={p2_candidates[0]['scene_id']} "
+            f"list_id={p2_candidates[0]['list_id']} repeats_page1={same_top}"
+        )
 
-    # Print pagination clues
-    page_links = []
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        txt = clean_text(a.get_text(" ", strip=True))
-        if re.search(r"(page|next|/sys/load/pages)", f"{href} {txt}", re.I):
-            page_links.append({"text": txt[:40], "href": href})
-    if page_links:
-        print(f"[inspect:pagination_links] {json.dumps(page_links[:12], indent=2)}")
-
-    # 3. Inspect 1 full scene detail page
     row, debug = fetch_scene_detail(scraper, candidates[0], include_samples=True)
     print(f"[inspect:detail_debug] {json.dumps(debug, indent=2)}")
     print(f"[inspect:detail_parsed] {json.dumps(row, indent=2)}")
@@ -721,14 +852,13 @@ def main() -> int:
     )
 
     new_candidates: list[dict[str, Any]] = []
+    seen_page_heads: set[str] = set()
+
     for page in range(1, MAX_PAGES + 1):
         listing_url = build_listing_url(page)
         status, final_url, html_text = fetch_html(scraper, listing_url)
         if looks_blocked(status, html_text):
-            print(
-                f"[blocked] HTTP {status} on {final_url}. "
-                f"Snippet: {clean_text(html_text[:300])}"
-            )
+            print(f"[blocked] HTTP {status} on {final_url}. Snippet: {clean_text(html_text[:300])}")
             return 1
         if status != 200:
             print(f"[error] HTTP {status} on {final_url}")
@@ -737,11 +867,17 @@ def main() -> int:
         candidates = parse_listing_candidates(html_text, final_url)
         print(f"[page {page}] found {len(candidates)} scene link(s) at {final_url}")
         if not candidates:
-            print("[stop] No scene links matched; run with INSPECT_ONLY=true to check hrefs.")
+            print("[stop] No scene links matched; run with INSPECT_ONLY=true to check.")
             break
 
+        head_id = candidates[0]["scene_id"]
+        if head_id in seen_page_heads:
+            print(f"[stop] Page {page} repeated head scene_id={head_id}; pagination URL needs adjustment.")
+            break
+        seen_page_heads.add(head_id)
+
         extracted_lids = [c["list_id"] for c in candidates if c.get("list_id") is not None]
-        reliable_list_ids = len(extracted_lids) == len(set(extracted_lids)) and len(extracted_lids) > 0
+        reliable_list_ids = len(extracted_lids) == len(candidates) and len(set(extracted_lids)) == len(extracted_lids)
 
         unseen_on_page = 0
         for c in candidates:
@@ -773,11 +909,13 @@ def main() -> int:
     for idx, cand in enumerate(new_candidates):
         try:
             row, _ = fetch_scene_detail(scraper, cand)
-            # Keep the real #<list_id> when extracted; otherwise assign monotonically above max_list_id.
             if row.get("list_id") is None:
                 row["list_id"] = max_list_id + (total_new - idx)
             parsed_rows.append(row)
-            print(f"[detail {idx + 1}/{total_new}] {row['scene_id']} | list_id={row['list_id']} | {row['release_date']} | {row['title']}")
+            print(
+                f"[detail {idx + 1}/{total_new}] {row['scene_id']} | list_id={row['list_id']} | "
+                f"{row['release_date']} | {row['title']}"
+            )
         except Exception as err:
             print(f"[warn] Skipping {cand['data18_url']}: {err}")
         if idx + 1 < total_new and DETAIL_DELAY_SEC > 0:
