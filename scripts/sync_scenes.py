@@ -568,16 +568,50 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
 def run_inspect(scraper: requests.Session) -> int:
     url = build_listing_url(1)
     print(f"[inspect] Fetching listing page: {url}")
-    status, final_url, html_text = fetch_html(scraper, url)
-    soup = BeautifulSoup(html_text, "html.parser")
+    res = scraper.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+    soup = BeautifulSoup(res.text, "html.parser")
     page_title = clean_text(soup.title.get_text(" ", strip=True) if soup.title else "")
-    print(f"[inspect] HTTP {status} final_url={final_url} title={page_title!r} bytes={len(html_text)}")
+    print(f"[inspect] HTTP {res.status_code} final_url={res.url} title={page_title!r} bytes={len(res.text)}")
 
-    if looks_blocked(status, html_text):
-        print(f"[inspect:blocked] Snippet: {clean_text(html_text[:400])}")
+    if looks_blocked(res.status_code, res.text):
+        interesting_headers = {
+            k: v
+            for k, v in res.headers.items()
+            if k.lower() in {"server", "content-type", "set-cookie", "cf-ray", "location", "www-authenticate", "x-cache"}
+        }
+        print(f"[inspect:headers] {json.dumps(interesting_headers, indent=2)}")
+        print(f"[inspect:cookies] {json.dumps(scraper.cookies.get_dict())}")
+
+        body_text = clean_text(soup.body.get_text(" ", strip=True) if soup.body else res.text)
+        print(f"[inspect:body_text] {body_text[:1500]}")
+
+        forms = []
+        for form in soup.find_all("form"):
+            inputs = [
+                {"name": i.get("name"), "type": i.get("type"), "value": i.get("value")}
+                for i in form.find_all("input")
+            ]
+            forms.append({"action": form.get("action"), "method": form.get("method"), "inputs": inputs})
+        if forms:
+            print(f"[inspect:forms] {json.dumps(forms, indent=2)}")
+
+        links = [
+            {"text": clean_text(a.get_text(" ", strip=True)), "href": a.get("href")}
+            for a in soup.find_all("a", href=True)
+        ]
+        if links:
+            print(f"[inspect:links] {json.dumps(links[:15], indent=2)}")
+
+        scripts = [
+            s.get("src") or clean_text(s.string or s.get_text())[:300]
+            for s in soup.find_all("script")
+        ]
+        if scripts:
+            print(f"[inspect:scripts] {json.dumps(scripts[:5], indent=2)}")
+
         return 1
 
-    candidates = parse_listing_candidates(html_text, final_url)
+    candidates = parse_listing_candidates(res.text, res.url)
     print(f"[inspect] Matched {len(candidates)} candidate scene link(s)")
     if not candidates:
         sample_links = [a["href"] for a in soup.find_all("a", href=True)[:25]]
