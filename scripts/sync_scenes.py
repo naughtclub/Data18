@@ -103,7 +103,20 @@ LABEL_FIELD_MAP = {
     "pornstars": "cast_names",
 }
 
-
+def make_scraper_session() -> requests.Session:
+    """Separate browser-like session strictly for scraping Data18 pages."""
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.data18.com/",
+    })
+    return session
 def make_supabase_session() -> requests.Session:
     """Dedicated non-browser session for Supabase (avoids 401 on sb_secret_ keys)."""
     if SUPABASE_SECRET_KEY.startswith("sb_publishable_"):
