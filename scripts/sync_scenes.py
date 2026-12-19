@@ -464,6 +464,14 @@ def truncate_synopsis(text: str, limit: int = SYNOPSIS_MAX_LEN) -> str:
     return clipped or text[:limit]
 
 
+SEO_BOILERPLATE_PATTERNS = (
+    r"\bhd videos?\s+stream\b",
+    r"\bfree trailer,\s*video preview\b",
+    r"\bvideo preview and \d+\s+photos?\b",
+    r"^hardcore scene by studio\b",
+)
+
+
 def clean_synopsis_candidate(raw: Any) -> str | None:
     if not raw:
         return None
@@ -477,6 +485,8 @@ def clean_synopsis_candidate(raw: Any) -> str | None:
     if re.match(r"^(?:watch|free porn|stream|find|data18)\b", low) and "data18" in low:
         return None
     if low.startswith("data18"):
+        return None
+    if any(re.search(pat, low) for pat in SEO_BOILERPLATE_PATTERNS):
         return None
     return truncate_synopsis(text)
 
