@@ -1,31 +1,42 @@
 name: Crawl Older Data18 Pages
 
 on:
+  schedule:
+    # Runs every 2 hours at :20 UTC (staggered away from your hourly sync)
+    - cron: "20 */2 * * *"
   workflow_dispatch:
     inputs:
       start_page:
-        description: "First Data18 listing page to crawl"
-        default: "2"
-      max_pages:
-        description: "Number of pages to crawl in this run"
-        default: "5"
-      max_scenes:
-        description: "Max new scenes to scrape in this run"
-        default: "150"
-      detail_delay_sec:
-        description: "Seconds between scene detail fetches"
-        default: "1.5"
-      listing_page_template:
-        description: "Optional URL pattern with {page} if ?page=2 repeats page 1"
+        description: "Optional override page (leave blank to auto-resume from crawl_state.json)"
         default: ""
+      max_pages:
+        description: "Number of pages to crawl"
+        default: "3"
+      max_scenes:
+        description: "Max new scenes per run"
+        default: "90"
+      detail_delay_sec:
+        description: "Base delay between detail requests (jitter added automatically)"
+        default: "1.6"
+      max_target_rows:
+        description: "Stop crawling once table reaches this many rows (0 = no cap)"
+        default: "50000"
       dry_run:
-        description: "Preview without writing to Supabase"
+        description: "Preview without writing to Supabase or crawl_state.json"
         type: boolean
         default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data18-crawl
+  cancel-in-progress: false
 
 jobs:
   crawl:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -36,11 +47,23 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          AUTO_RESUME: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
           START_PAGE: ${{ inputs.start_page }}
-          MAX_PAGES: ${{ inputs.max_pages }}
-          MAX_SCENES_PER_RUN: ${{ inputs.max_scenes }}
-          DETAIL_DELAY_SEC: ${{ inputs.detail_delay_sec }}
-          PAGE_DELAY_SEC: "2.5"
-          LISTING_PAGE_TEMPLATE: ${{ inputs.listing_page_template }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          MAX_PAGES: ${{ inputs.max_pages || '3' }}
+          MAX_SCENES_PER_RUN: ${{ inputs.max_scenes || '90' }}
+          DETAIL_DELAY_SEC: ${{ inputs.detail_delay_sec || '1.6' }}
+          PAGE_DELAY_SEC: "3.0"
+          MAX_RUNTIME_SEC: "480"
+          COOLDOWN_MINUTES: "120"
+          MAX_TARGET_ROWS: ${{ inputs.max_target_rows || '50000' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python scripts/crawl_pages.py
+      - name: Commit crawl state
+        if: ${{ !cancelled() && inputs.dry_run != true }}
+        run: |
+          if [ -f data/crawl_state.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/crawl_state.json
+            git diff --cached --quiet || (git commit -m "chore: update crawl state [skip ci]" && git push)
+          fi
