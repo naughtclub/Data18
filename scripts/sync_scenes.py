@@ -567,49 +567,41 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
 
 def run_inspect(scraper: requests.Session) -> int:
     url = build_listing_url(1)
-    print(f"[inspect] Fetching listing page: {url}")
+    print(f"[inspect] Fetching listing page (attempt 1): {url}")
     res = scraper.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
     soup = BeautifulSoup(res.text, "html.parser")
     page_title = clean_text(soup.title.get_text(" ", strip=True) if soup.title else "")
     print(f"[inspect] HTTP {res.status_code} final_url={res.url} title={page_title!r} bytes={len(res.text)}")
+    print(f"[inspect:cookies_1] {json.dumps(scraper.cookies.get_dict())}")
+    print(f"[inspect:set_cookie_1] {res.headers.get('Set-Cookie')!r}")
 
     if looks_blocked(res.status_code, res.text):
-        interesting_headers = {
-            k: v
-            for k, v in res.headers.items()
-            if k.lower() in {"server", "content-type", "set-cookie", "cf-ray", "location", "www-authenticate", "x-cache"}
-        }
-        print(f"[inspect:headers] {json.dumps(interesting_headers, indent=2)}")
-        print(f"[inspect:cookies] {json.dumps(scraper.cookies.get_dict())}")
+        body_html = str(soup.body) if soup.body else res.text
+        print("[inspect:body_html]")
+        print(body_html)
 
-        body_text = clean_text(soup.body.get_text(" ", strip=True) if soup.body else res.text)
-        print(f"[inspect:body_text] {body_text[:1500]}")
-
-        forms = []
-        for form in soup.find_all("form"):
-            inputs = [
-                {"name": i.get("name"), "type": i.get("type"), "value": i.get("value")}
-                for i in form.find_all("input")
-            ]
-            forms.append({"action": form.get("action"), "method": form.get("method"), "inputs": inputs})
-        if forms:
-            print(f"[inspect:forms] {json.dumps(forms, indent=2)}")
-
-        links = [
-            {"text": clean_text(a.get_text(" ", strip=True)), "href": a.get("href")}
-            for a in soup.find_all("a", href=True)
+        onclicks = [
+            {"tag": el.name, "text": clean_text(el.get_text(" ", strip=True)), "onclick": el.get("onclick")}
+            for el in soup.find_all(attrs={"onclick": True})
         ]
-        if links:
-            print(f"[inspect:links] {json.dumps(links[:15], indent=2)}")
+        if onclicks:
+            print(f"[inspect:onclicks] {json.dumps(onclicks, indent=2)}")
 
-        scripts = [
-            s.get("src") or clean_text(s.string or s.get_text())[:300]
-            for s in soup.find_all("script")
-        ]
-        if scripts:
-            print(f"[inspect:scripts] {json.dumps(scripts[:5], indent=2)}")
-
-        return 1
+        # Test whether re-sending the cookie(s) from attempt 1 clears the age gate
+        if scraper.cookies:
+            print("[inspect] Retrying listing page (attempt 2) with session cookies...")
+            time.sleep(1)
+            res2 = scraper.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+            soup2 = BeautifulSoup(res2.text, "html.parser")
+            title2 = clean_text(soup2.title.get_text(" ", strip=True) if soup2.title else "")
+            print(f"[inspect:retry] HTTP {res2.status_code} final_url={res2.url} title={title2!r} bytes={len(res2.text)}")
+            print(f"[inspect:cookies_2] {json.dumps(scraper.cookies.get_dict())}")
+            if not looks_blocked(res2.status_code, res2.text):
+                res, soup = res2, soup2
+            else:
+                return 1
+        else:
+            return 1
 
     candidates = parse_listing_candidates(res.text, res.url)
     print(f"[inspect] Matched {len(candidates)} candidate scene link(s)")
