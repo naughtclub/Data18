@@ -2,19 +2,31 @@ name: Sync Scenes to Supabase
 
 on:
   schedule:
-    # Runs hourly at :17 UTC to avoid top-of-the-hour runner delays
     - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
+      inspect_only:
+        description: "Inspect page 1 + 1 scene without writing to Supabase"
+        required: false
+        type: boolean
+        default: true
+      dry_run:
+        description: "Parse new scenes without writing to Supabase"
+        required: false
+        type: boolean
+        default: true
       max_pages:
         description: "Max listing pages to scan"
         required: false
-        default: "5"
-      dry_run:
-        description: "Parse without writing to Supabase"
+        default: "3"
+      max_scenes:
+        description: "Max new scene pages to fetch per run"
         required: false
-        type: boolean
-        default: false
+        default: "30"
+      listing_url:
+        description: "Override starting listing URL (optional)"
+        required: false
+        default: "https://www.data18.com/scenes"
 
 permissions:
   contents: read
@@ -44,7 +56,9 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          MAX_PAGES: ${{ inputs.max_pages || '5' }}
+          INSPECT_ONLY: ${{ inputs.inspect_only || 'false' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
-          PAGE_DELAY_SEC: "1.5"
+          MAX_PAGES: ${{ inputs.max_pages || '3' }}
+          MAX_SCENES_PER_RUN: ${{ inputs.max_scenes || '30' }}
+          LISTING_URL: ${{ inputs.listing_url || 'https://www.data18.com/scenes' }}
         run: python scripts/sync_scenes.py
