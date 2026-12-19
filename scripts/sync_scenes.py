@@ -108,7 +108,9 @@ LABEL_FIELD_MAP = {
     "pornstars": "cast_names",
 }
 
-SYNOPSIS_LABELS = {"story", "storyline", "synopsis", "description", "plot"}
+PRIMARY_SYNOPSIS_LABELS = {"story", "storyline", "scene description", "scene story", "synopsis", "description", "plot"}
+FALLBACK_SYNOPSIS_LABELS = {"movie description", "movie synopsis"}
+SYNOPSIS_LABELS = PRIMARY_SYNOPSIS_LABELS | FALLBACK_SYNOPSIS_LABELS
 
 
 def make_scraper_session() -> requests.Session:
@@ -472,14 +474,20 @@ SEO_BOILERPLATE_PATTERNS = (
 )
 
 
+def normalize_label(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z\s]+", " ", raw.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def clean_synopsis_candidate(raw: Any) -> str | None:
     if not raw:
         return None
-    text = str(raw)
+    text = html.unescape(str(raw))
     if "<" in text and ">" in text:
         text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+        text = html.unescape(text)
     text = clean_text(text)
-    text = re.sub(r"^[\s\-–—•·:]+", "", text)
+    text = re.sub(r"^(?:[\s*•·\-–—:]|--)+", "", text).strip()
     text = re.sub(r"\(\s+", "(", text)
     text = re.sub(r"\s+\)", ")", text)
     text = re.sub(r"\s+([.,!?;:])", r"\1", text)
@@ -493,6 +501,41 @@ def clean_synopsis_candidate(raw: Any) -> str | None:
     if any(re.search(pat, low) for pat in SEO_BOILERPLATE_PATTERNS):
         return None
     return truncate_synopsis(text)
+
+
+def _text_after_label_tag(tag: Any, lbl_raw: str) -> str:
+    parts: list[str] = []
+    char_count = 0
+    for sib in tag.next_siblings:
+        name = getattr(sib, "name", None)
+        if name in {"p", "div", "hr", "table", "ul", "ol", "h1", "h2", "h3", "h4"}:
+            break
+        if name == "br":
+            if char_count >= 25:
+                break
+            continue
+        if name in {"b", "strong"}:
+            sib_txt = clean_text(sib.get_text(" ", strip=True))
+            sib_norm = normalize_label(sib_txt)
+            if sib_norm in SYNOPSIS_LABELS or (sib_txt.endswith(":") and len(sib_txt) <= 30):
+                break
+        txt = clean_text(sib.get_text(" ", strip=True) if name else str(sib))
+        if txt:
+            parts.append(txt)
+            char_count += len(txt)
+
+    combined = " ".join(parts)
+    if len(combined) >= 40:
+        return combined
+
+    # Fallback if the body sits inside a wrapper container after the label
+    if tag.parent:
+        parent_txt = clean_text(tag.parent.get_text(" ", strip=True))
+        if len(parent_txt) <= 2500:
+            pos = parent_txt.lower().find(lbl_raw.lower())
+            if pos != -1:
+                return parent_txt[pos + len(lbl_raw) :]
+    return combined
 
 
 def extract_synopsis(soup: BeautifulSoup, ld_objs: list[dict[str, Any]]) -> tuple[str | None, str | None]:
@@ -521,17 +564,25 @@ def extract_synopsis(soup: BeautifulSoup, ld_objs: list[dict[str, Any]]) -> tupl
             if cleaned:
                 return cleaned, f"css:{sel}"
 
-    # 3. Labeled Story / Description / Synopsis blocks
-    for tag in soup.find_all(["b", "strong"]):
+    # 3. Labeled blocks: prefer scene Story/Description before Movie Description
+    fallback_hit: tuple[str, str] | None = None
+    for tag in soup.find_all(["b", "strong", "span", "h2", "h3", "h4"]):
         lbl_raw = clean_text(tag.get_text(" ", strip=True))
-        lbl = lbl_raw.rstrip(":").lower()
-        if lbl in SYNOPSIS_LABELS and tag.parent:
-            parent_txt = clean_text(tag.parent.get_text(" ", strip=True))
-            if len(parent_txt) <= 2500:
-                stripped = re.sub(rf"^{re.escape(lbl_raw)}\s*:?\s*", "", parent_txt, flags=re.IGNORECASE)
-                cleaned = clean_synopsis_candidate(stripped)
-                if cleaned:
-                    return cleaned, f"label:{lbl}"
+        if not lbl_raw or len(lbl_raw) > 45:
+            continue
+        lbl = normalize_label(lbl_raw)
+        if lbl not in SYNOPSIS_LABELS:
+            continue
+        cleaned = clean_synopsis_candidate(_text_after_label_tag(tag, lbl_raw))
+        if not cleaned:
+            continue
+        if lbl in PRIMARY_SYNOPSIS_LABELS:
+            return cleaned, f"label:{lbl}"
+        if fallback_hit is None:
+            fallback_hit = (cleaned, f"label:{lbl}")
+
+    if fallback_hit:
+        return fallback_hit
 
     # 4. Meta description fallback
     for attrs, source in (
