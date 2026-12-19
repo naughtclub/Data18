@@ -566,56 +566,40 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
 
 
 def run_inspect(scraper: requests.Session) -> int:
-    url = build_listing_url(1)
-    print(f"[inspect] Fetching listing page (attempt 1): {url}")
-    res = scraper.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
-    soup = BeautifulSoup(res.text, "html.parser")
-    page_title = clean_text(soup.title.get_text(" ", strip=True) if soup.title else "")
-    print(f"[inspect] HTTP {res.status_code} final_url={res.url} title={page_title!r} bytes={len(res.text)}")
-    print(f"[inspect:cookies_1] {json.dumps(scraper.cookies.get_dict())}")
-    print(f"[inspect:set_cookie_1] {res.headers.get('Set-Cookie')!r}")
+    listing_url = build_listing_url(1)
+    print(f"[inspect] Step 1 - listing: {listing_url}")
+    res1 = scraper.get(listing_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+    print(f"[inspect:1] HTTP {res1.status_code} final_url={res1.url} bytes={len(res1.text)}")
+    print(f"[inspect:1:cookies] {json.dumps(scraper.cookies.get_dict())}")
 
-    if looks_blocked(res.status_code, res.text):
-        body_html = str(soup.body) if soup.body else res.text
-        print("[inspect:body_html]")
-        print(body_html)
+    captcha_url = "https://www.data18.com/sys/captcha"
+    print(f"[inspect] Step 2 - gate endpoint: {captcha_url}")
+    res2 = scraper.get(captcha_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+    soup2 = BeautifulSoup(res2.text, "html.parser")
+    title2 = clean_text(soup2.title.get_text(" ", strip=True) if soup2.title else "")
+    print(f"[inspect:2] HTTP {res2.status_code} final_url={res2.url} title={title2!r} bytes={len(res2.text)}")
+    print(f"[inspect:2:cookies] {json.dumps(scraper.cookies.get_dict())}")
+    print(f"[inspect:2:set_cookie] {res2.headers.get('Set-Cookie')!r}")
+    print(f"[inspect:2:body_text] {clean_text(soup2.body.get_text(' ', strip=True) if soup2.body else res2.text)[:1000]}")
 
-        onclicks = [
-            {"tag": el.name, "text": clean_text(el.get_text(" ", strip=True)), "onclick": el.get("onclick")}
-            for el in soup.find_all(attrs={"onclick": True})
-        ]
-        if onclicks:
-            print(f"[inspect:onclicks] {json.dumps(onclicks, indent=2)}")
+    scripts = [
+        s.get("src") or clean_text(s.string or s.get_text())[:300]
+        for s in soup2.find_all("script")
+    ]
+    if scripts:
+        print(f"[inspect:2:scripts] {json.dumps(scripts[:10], indent=2)}")
 
-        # Test whether re-sending the cookie(s) from attempt 1 clears the age gate
-        if scraper.cookies:
-            print("[inspect] Retrying listing page (attempt 2) with session cookies...")
-            time.sleep(1)
-            res2 = scraper.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
-            soup2 = BeautifulSoup(res2.text, "html.parser")
-            title2 = clean_text(soup2.title.get_text(" ", strip=True) if soup2.title else "")
-            print(f"[inspect:retry] HTTP {res2.status_code} final_url={res2.url} title={title2!r} bytes={len(res2.text)}")
-            print(f"[inspect:cookies_2] {json.dumps(scraper.cookies.get_dict())}")
-            if not looks_blocked(res2.status_code, res2.text):
-                res, soup = res2, soup2
-            else:
-                return 1
-        else:
-            return 1
+    forms = [
+        {
+            "action": f.get("action"),
+            "method": f.get("method"),
+            "inputs": [{"name": i.get("name"), "type": i.get("type")} for i in f.find_all("input")],
+        }
+        for f in soup2.find_all("form")
+    ]
+    if forms:
+        print(f"[inspect:2:forms] {json.dumps(forms, indent=2)}")
 
-    candidates = parse_listing_candidates(res.text, res.url)
-    print(f"[inspect] Matched {len(candidates)} candidate scene link(s)")
-    if not candidates:
-        sample_links = [a["href"] for a in soup.find_all("a", href=True)[:25]]
-        print(f"[inspect] Sample raw hrefs: {json.dumps(sample_links, indent=2)}")
-        return 0
-
-    for c in candidates[:5]:
-        print(f"  - {c['scene_id']} -> {c['data18_url']} (fallback_title={c['fallback_title']!r})")
-
-    row, debug = fetch_scene_detail(scraper, candidates[0])
-    print(f"[inspect:detail] debug={json.dumps(debug)}")
-    print(f"[inspect:detail] parsed={json.dumps(row, indent=2)}")
     return 0
 
 
