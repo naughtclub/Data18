@@ -327,14 +327,21 @@ def pick_scene_posters(
     fulls = [u for u in pool if "/media/t/" not in urlparse(u).path.lower()]
 
     valid_fallback = fallback_poster if fallback_poster and is_scene_media_url(fallback_poster) else None
-    if valid_fallback and "/media/t/" not in urlparse(valid_fallback).path.lower() and not fulls:
-        fulls.append(valid_fallback)
+    if valid_fallback:
+        if "/media/t/" in urlparse(valid_fallback).path.lower():
+            if not thumbs:
+                thumbs.append(valid_fallback)
+        elif not fulls:
+            fulls.append(valid_fallback)
 
-    best = (fulls[0] if fulls else None) or (thumbs[0] if thumbs else None) or valid_fallback
-    if not best and fallback_poster and is_usable_image_url(fallback_poster):
-        best = fallback_poster
+    poster_url = (thumbs[0] if thumbs else None) or (fulls[0] if fulls else None) or valid_fallback
+    hd_poster_url = (fulls[0] if fulls else None) or poster_url
 
-    return best, best
+    if not poster_url and fallback_poster and is_usable_image_url(fallback_poster):
+        poster_url = fallback_poster
+    if not hd_poster_url:
+        hd_poster_url = poster_url
+    return poster_url, hd_poster_url
 
 
 def is_performer_profile_href(href: str) -> bool:
