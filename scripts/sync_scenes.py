@@ -14,6 +14,8 @@ from bs4 import BeautifulSoup
 SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
 SUPABASE_SECRET_KEY = os.environ["SUPABASE_SECRET_KEY"].strip()
 
+AGE_GATE_URL = "https://www.data18.com/sys/captcha"
+FALLBACK_LOAD_URL = "https://www.data18.com/sys/load/pages/1/1/0/index/null/1/0"
 LISTING_URL = os.environ.get("LISTING_URL", "https://www.data18.com/scenes").strip()
 # Supports placeholders like {page} if your target uses a custom paging URL;
 # otherwise appends ?page=<n> for page >= 2.
@@ -56,7 +58,14 @@ SCENE_COLUMNS = (
 
 BAD_SUBPATH_WORDS = ("/gallery", "/images", "/reviews", "/comments", "/forum", "/cast", "/edit")
 BAD_IMG_WORDS = ("logo", "favicon", "avatar", "placeholder", "banner", "sprite", "1x1")
-BOT_MARKERS = ("just a moment", "cf-browser-verification", "attention required", "captcha", "access denied")
+# Removed bare "captcha" so unlocked pages referencing /sys/captcha don't false-positive.
+BOT_MARKERS = (
+    "just a moment",
+    "cf-browser-verification",
+    "attention required",
+    "access denied",
+    "adults only! (+18)",
+)
 
 DATE_FORMATS = (
     "%Y-%m-%d",
@@ -155,13 +164,36 @@ def build_listing_url(page: int) -> str:
     return f"{LISTING_URL}{sep}page={page}"
 
 
+def is_age_gate(status: int, html_text: str) -> bool:
+    if status != 403:
+        return False
+    low = html_text[:4000].lower()
+    return "adults only" in low or "/sys/captcha" in low
+
+
+def pass_age_gate(scraper: requests.Session) -> requests.Response:
+    print(f"[gate] Visiting {AGE_GATE_URL}")
+    res = scraper.get(AGE_GATE_URL, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+    print(
+        f"[gate] HTTP {res.status_code} final_url={res.url} "
+        f"bytes={len(res.text)} cookies={sorted(scraper.cookies.get_dict().keys())}"
+    )
+    return res
+
+
 def fetch_html(scraper: requests.Session, url: str) -> tuple[int, str, str]:
-    """Fetch HTML with limited retries on transient errors; fail clearly on blocks."""
+    """Fetch HTML, automatically clearing Data18's /sys/captcha gate once if hit."""
+    gate_attempted = False
     last_res = None
-    for attempt in range(1, 4):
+    for attempt in range(1, 5):
         res = scraper.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
         last_res = res
-        if res.status_code in {429, 502, 503, 504} and attempt < 3:
+        if is_age_gate(res.status_code, res.text) and not gate_attempted:
+            gate_attempted = True
+            pass_age_gate(scraper)
+            time.sleep(0.5)
+            continue
+        if res.status_code in {429, 502, 503, 504} and attempt < 4:
             wait = attempt * 3
             print(f"[warn] HTTP {res.status_code} on {url}; retrying in {wait}s...")
             time.sleep(wait)
@@ -228,6 +260,22 @@ def is_usable_image_url(url: str) -> bool:
     return url.startswith(("http://", "https://"))
 
 
+def extract_list_id_near(tag: Any) -> int | None:
+    """Best-effort extraction of Data18's #<list_id> label within the same scene card."""
+    cur = tag
+    for _ in range(5):
+        if cur is None or getattr(cur, "name", None) in {"body", "html", "[document]"}:
+            break
+        text = clean_text(cur.get_text(" ", strip=True))
+        if len(text) > 500:
+            break
+        m = re.search(r"#(\d{4,8})\b", text)
+        if m:
+            return int(m.group(1))
+        cur = cur.parent
+    return None
+
+
 def extract_json_ld_objects(soup: BeautifulSoup) -> list[dict[str, Any]]:
     objs: list[dict[str, Any]] = []
     for tag in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
@@ -252,7 +300,7 @@ def extract_json_ld_objects(soup: BeautifulSoup) -> list[dict[str, Any]]:
 
 
 def parse_listing_candidates(html_text: str, base_url: str) -> list[dict[str, Any]]:
-    """Extract ordered, unique scene links + fallback card title/poster from a listing page."""
+    """Extract ordered, unique scene links + card list_id/title/poster from a listing page."""
     soup = BeautifulSoup(html_text, "html.parser")
     seen_ids: set[str] = set()
     candidates: list[dict[str, Any]] = []
@@ -289,6 +337,7 @@ def parse_listing_candidates(html_text: str, base_url: str) -> list[dict[str, An
         fallback_title = clean_title(a.get("title") or (img.get("alt") if img else "") or a.get_text(" ", strip=True))
         candidates.append({
             "scene_id": scene_id,
+            "list_id": extract_list_id_near(a),
             "data18_url": abs_url.split("#")[0].split("?")[0],
             "fallback_title": fallback_title or None,
             "fallback_poster": fallback_img or None,
@@ -344,7 +393,6 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
     for tag in soup.find_all(["b", "strong"]):
         lbl = clean_text(tag.get_text(" ", strip=True))
         if lbl.endswith(":") and tag.parent:
-            # Copy value siblings after the label inside the same parent
             parent_text = clean_text(tag.parent.get_text(" ", strip=True))
             if len(parent_text) <= 500:
                 record(lbl, tag.parent)
@@ -352,7 +400,11 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
     return found
 
 
-def fetch_scene_detail(scraper: requests.Session, candidate: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def fetch_scene_detail(
+    scraper: requests.Session,
+    candidate: dict[str, Any],
+    include_samples: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Fetch and parse one scene page into public.scenes fields + debug info."""
     url = candidate["data18_url"]
     scene_id = candidate["scene_id"]
@@ -443,10 +495,20 @@ def fetch_scene_detail(scraper: requests.Session, candidate: dict[str, Any]) -> 
     if candidate.get("fallback_poster"):
         images.append(candidate["fallback_poster"])
 
+    # Also inspect raw <img> tags on the page so dt18.com posters are collected in inspect mode
+    page_dt18_imgs: list[str] = []
+    for img in soup.find_all("img"):
+        src = (img.get("data-src") or img.get("src") or "").strip()
+        if not src:
+            continue
+        full_img = urljoin(final_url, src)
+        if is_usable_image_url(full_img) and "dt18.com" in urlparse(full_img).netloc.lower():
+            page_dt18_imgs.append(full_img)
+    page_dt18_imgs = dedupe_strings(page_dt18_imgs)
+
     images = [u for u in dedupe_strings(images) if is_usable_image_url(u)]
-    # Prefer dt18.com image hosts if present (matches Stream18 ALLOWED_IMG_HOSTS)
     dt18_imgs = [u for u in images if "dt18.com" in urlparse(u).netloc.lower()]
-    chosen_imgs = dt18_imgs or images
+    chosen_imgs = dt18_imgs or page_dt18_imgs or images
     poster_url = chosen_imgs[0] if chosen_imgs else None
     hd_poster_url = chosen_imgs[1] if len(chosen_imgs) > 1 else poster_url
 
@@ -462,23 +524,31 @@ def fetch_scene_detail(scraper: requests.Session, candidate: dict[str, Any]) -> 
                     cast_names.append(name)
     cast_names = dedupe_strings(cast_names)
 
+    org_samples: list[dict[str, str]] = []
     for a in soup.find_all("a", href=True):
-        href = a["href"].lower()
+        href = a["href"]
+        href_low = href.lower()
         txt = clean_text(a.get_text(" ", strip=True))
         if not txt or len(txt) > 80:
             continue
-        if not studio and "/studios/" in href:
+        if not studio and "/studios/" in href_low:
             studio = txt
-        elif not site and "/sites/" in href:
+        elif not site and "/sites/" in href_low:
             site = txt
-        elif not webserie and ("/webseries/" in href or "/series/" in href):
+        elif not webserie and ("/webseries/" in href_low or "/series/" in href_low):
             webserie = txt
-        elif not network and "/networks/" in href:
+        elif not network and "/networks/" in href_low:
             network = txt
+        if include_samples and any(
+            k in href_low
+            for k in ("/studio", "/site", "/webserie", "/series", "/network", "/group", "/name/", "/pornstar")
+        ):
+            if len(org_samples) < 20:
+                org_samples.append({"text": txt, "href": href})
 
     row = {
         "scene_id": scene_id,
-        "list_id": None,  # assigned in main() relative to max_list_id
+        "list_id": candidate.get("list_id"),
         "title": title or None,
         "release_date": release_date,
         "poster_url": poster_url,
@@ -491,13 +561,17 @@ def fetch_scene_detail(scraper: requests.Session, candidate: dict[str, Any]) -> 
         "network": network or None,
         "media_group": media_group or None,
     }
-    debug = {
+    debug: dict[str, Any] = {
         "http_status": status,
         "page_title": clean_text(soup.title.get_text(" ", strip=True) if soup.title else ""),
         "json_ld_count": len(ld_objs),
         "labeled_keys": sorted(labeled.keys()),
         "image_candidates": len(images),
     }
+    if include_samples:
+        debug["sample_dt18_imgs"] = page_dt18_imgs[:8]
+        debug["sample_org_and_cast_links"] = org_samples
+        debug["body_text_sample"] = clean_text(soup.body.get_text(" ", strip=True) if soup.body else "")[:1200]
     return row, debug
 
 
@@ -565,41 +639,71 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
     return len(items)
 
 
+def _inspect_listing_source(scraper: requests.Session, url: str) -> tuple[str, BeautifulSoup, list[dict[str, Any]]]:
+    status, final_url, html_text = fetch_html(scraper, url)
+    soup = BeautifulSoup(html_text, "html.parser")
+    page_title = clean_text(soup.title.get_text(" ", strip=True) if soup.title else "")
+    print(f"[inspect] {url} -> HTTP {status} final_url={final_url} title={page_title!r} bytes={len(html_text)}")
+    if looks_blocked(status, html_text):
+        print(f"[inspect:blocked] Snippet: {clean_text(html_text[:400])}")
+        return final_url, soup, []
+    candidates = parse_listing_candidates(html_text, final_url)
+    print(f"[inspect] Matched {len(candidates)} candidate scene link(s) on {final_url}")
+    return final_url, soup, candidates
+
+
 def run_inspect(scraper: requests.Session) -> int:
-    listing_url = build_listing_url(1)
-    print(f"[inspect] Step 1 - listing: {listing_url}")
-    res1 = scraper.get(listing_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
-    print(f"[inspect:1] HTTP {res1.status_code} final_url={res1.url} bytes={len(res1.text)}")
-    print(f"[inspect:1:cookies] {json.dumps(scraper.cookies.get_dict())}")
+    # 1. Fetch LISTING_URL (auto-passes /sys/captcha on 403)
+    final_url, soup, candidates = _inspect_listing_source(scraper, build_listing_url(1))
 
-    captcha_url = "https://www.data18.com/sys/captcha"
-    print(f"[inspect] Step 2 - gate endpoint: {captcha_url}")
-    res2 = scraper.get(captcha_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
-    soup2 = BeautifulSoup(res2.text, "html.parser")
-    title2 = clean_text(soup2.title.get_text(" ", strip=True) if soup2.title else "")
-    print(f"[inspect:2] HTTP {res2.status_code} final_url={res2.url} title={title2!r} bytes={len(res2.text)}")
-    print(f"[inspect:2:cookies] {json.dumps(scraper.cookies.get_dict())}")
-    print(f"[inspect:2:set_cookie] {res2.headers.get('Set-Cookie')!r}")
-    print(f"[inspect:2:body_text] {clean_text(soup2.body.get_text(' ', strip=True) if soup2.body else res2.text)[:1000]}")
+    # 2. If /scenes didn't yield matches, also inspect the homepage and /sys/load/pages endpoint
+    if not candidates:
+        sample_links = [
+            a["href"] for a in soup.find_all("a", href=True)
+            if not a["href"].startswith(("#", "javascript:"))
+        ][:30]
+        print(f"[inspect] Sample hrefs on {final_url}: {json.dumps(sample_links, indent=2)}")
 
-    scripts = [
-        s.get("src") or clean_text(s.string or s.get_text())[:300]
-        for s in soup2.find_all("script")
-    ]
-    if scripts:
-        print(f"[inspect:2:scripts] {json.dumps(scripts[:10], indent=2)}")
+        for alt_url in ("https://www.data18.com/", FALLBACK_LOAD_URL):
+            if alt_url.rstrip("/") == final_url.rstrip("/"):
+                continue
+            final_url, soup, candidates = _inspect_listing_source(scraper, alt_url)
+            if candidates:
+                break
 
-    forms = [
-        {
-            "action": f.get("action"),
-            "method": f.get("method"),
-            "inputs": [{"name": i.get("name"), "type": i.get("type")} for i in f.find_all("input")],
-        }
-        for f in soup2.find_all("form")
-    ]
-    if forms:
-        print(f"[inspect:2:forms] {json.dumps(forms, indent=2)}")
+    if not candidates:
+        body_snippet = clean_text(soup.body.get_text(" ", strip=True) if soup.body else "")
+        print(f"[inspect:body_snippet] {body_snippet[:1000]}")
+        return 1
 
+    print("[inspect:top_candidates]")
+    for c in candidates[:5]:
+        print(f"  - scene_id={c['scene_id']} list_id={c['list_id']} url={c['data18_url']} title={c['fallback_title']!r}")
+
+    # Print HTML around the first candidate so we can confirm exact card markup & selectors
+    first_href_part = urlparse(candidates[0]["data18_url"]).path
+    first_a = soup.find("a", href=lambda h: h and first_href_part in h)
+    if first_a:
+        card = first_a.parent
+        for _ in range(2):
+            if card and card.parent and card.parent.name not in {"body", "html"} and len(str(card.parent)) < 2500:
+                card = card.parent
+        print(f"[inspect:first_card_html]\n{str(card)[:1500]}")
+
+    # Print pagination clues
+    page_links = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        txt = clean_text(a.get_text(" ", strip=True))
+        if re.search(r"(page|next|/sys/load/pages)", f"{href} {txt}", re.I):
+            page_links.append({"text": txt[:40], "href": href})
+    if page_links:
+        print(f"[inspect:pagination_links] {json.dumps(page_links[:12], indent=2)}")
+
+    # 3. Inspect 1 full scene detail page
+    row, debug = fetch_scene_detail(scraper, candidates[0], include_samples=True)
+    print(f"[inspect:detail_debug] {json.dumps(debug, indent=2)}")
+    print(f"[inspect:detail_parsed] {json.dumps(row, indent=2)}")
     return 0
 
 
@@ -636,9 +740,14 @@ def main() -> int:
             print("[stop] No scene links matched; run with INSPECT_ONLY=true to check hrefs.")
             break
 
+        extracted_lids = [c["list_id"] for c in candidates if c.get("list_id") is not None]
+        reliable_list_ids = len(extracted_lids) == len(set(extracted_lids)) and len(extracted_lids) > 0
+
         unseen_on_page = 0
         for c in candidates:
             if c["scene_id"] in known_ids:
+                continue
+            if reliable_list_ids and max_list_id and c.get("list_id") and c["list_id"] <= max_list_id:
                 continue
             known_ids.add(c["scene_id"])
             new_candidates.append(c)
@@ -664,11 +773,11 @@ def main() -> int:
     for idx, cand in enumerate(new_candidates):
         try:
             row, _ = fetch_scene_detail(scraper, cand)
-            # Assign list_id monotonically above max_list_id (newest gets highest value)
-            # so Stream18's `release_date.desc.nullslast,list_id.desc` tiebreaker stays ordered.
-            row["list_id"] = max_list_id + (total_new - idx)
+            # Keep the real #<list_id> when extracted; otherwise assign monotonically above max_list_id.
+            if row.get("list_id") is None:
+                row["list_id"] = max_list_id + (total_new - idx)
             parsed_rows.append(row)
-            print(f"[detail {idx + 1}/{total_new}] {row['scene_id']} | {row['release_date']} | {row['title']}")
+            print(f"[detail {idx + 1}/{total_new}] {row['scene_id']} | list_id={row['list_id']} | {row['release_date']} | {row['title']}")
         except Exception as err:
             print(f"[warn] Skipping {cand['data18_url']}: {err}")
         if idx + 1 < total_new and DETAIL_DELAY_SEC > 0:
