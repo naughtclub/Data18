@@ -33,8 +33,12 @@ PAGE_DELAY_SEC = float(os.environ.get("PAGE_DELAY_SEC", "2.0"))
 DETAIL_DELAY_SEC = float(os.environ.get("DETAIL_DELAY_SEC", "1.0"))
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
 INSPECT_ONLY = os.environ.get("INSPECT_ONLY", "false").strip().lower() in {"1", "true", "yes"}
+VERIFY_IMB = os.environ.get("VERIFY_IMB", "true").strip().lower() in {"1", "true", "yes"}
+MAX_IMB_CHECKS = max(1, int(os.environ.get("MAX_IMB_CHECKS", "4")))
+SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "1200")))
 
 REQUEST_TIMEOUT = (10, 25)  # (connect_timeout, read_timeout)
+IMG_VERIFY_TIMEOUT = (8, 12)
 
 SCENE_COLUMNS = (
     "scene_id",
@@ -50,6 +54,7 @@ SCENE_COLUMNS = (
     "site",
     "network",
     "media_group",
+    "synopsis",
     "search_text",
     "ingested_at",
 )
@@ -103,6 +108,9 @@ LABEL_FIELD_MAP = {
     "pornstars": "cast_names",
 }
 
+SYNOPSIS_LABELS = {"story", "storyline", "synopsis", "description", "plot"}
+
+
 def make_scraper_session() -> requests.Session:
     """Separate browser-like session strictly for scraping Data18 pages."""
     session = requests.Session()
@@ -117,6 +125,8 @@ def make_scraper_session() -> requests.Session:
         "Referer": "https://www.data18.com/",
     })
     return session
+
+
 def make_supabase_session() -> requests.Session:
     """Dedicated non-browser session for Supabase (avoids 401 on sb_secret_ keys)."""
     if SUPABASE_SECRET_KEY.startswith("sb_publishable_"):
@@ -126,6 +136,7 @@ def make_supabase_session() -> requests.Session:
         )
     if SUPABASE_SECRET_KEY.startswith("eyJ") and SUPABASE_SECRET_KEY.count(".") == 2:
         import base64
+
         payload_b64 = SUPABASE_SECRET_KEY.split(".")[1]
         payload_b64 += "=" * (-len(payload_b64) % 4)
         try:
@@ -293,14 +304,90 @@ def is_scene_media_url(url: str) -> bool:
         return False
     if "/images/" in path or "/static/" in path:
         return False
+    if host == "imb.dt18.com":
+        return bool(re.search(r"\.(?:jpe?g|png|webp)$", path))
     return "/media/" in path and "/scenes/" in path
 
 
+def thumb_priority(url: str) -> int:
+    m = re.search(r"/media/t/(\d+)/", urlparse(url).path.lower())
+    return {"3": 0, "4": 1, "5": 2}.get(m.group(1), 9) if m else 9
+
+
+def verify_image_url(scraper: requests.Session, url: str) -> tuple[bool, int | None, str]:
+    headers = {
+        "Referer": "https://www.data18.com/",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Sec-Fetch-Dest": "image",
+        "Sec-Fetch-Mode": "no-cors",
+        "Sec-Fetch-Site": "cross-site",
+    }
+    try:
+        with scraper.get(
+            url,
+            headers=headers,
+            stream=True,
+            timeout=IMG_VERIFY_TIMEOUT,
+            allow_redirects=True,
+        ) as res:
+            ctype = (res.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            ok = res.status_code in {200, 206} and ctype.startswith("image/")
+            return ok, res.status_code, ctype
+    except requests.RequestException as err:
+        return False, None, str(err)[:80]
+
+
+def resolve_verified_imb(
+    scraper: requests.Session,
+    imb_candidates: list[str],
+) -> tuple[str | None, list[dict[str, Any]]]:
+    if not imb_candidates:
+        return None, []
+    if not VERIFY_IMB:
+        return imb_candidates[0], []
+
+    checks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for base_url in imb_candidates:
+        if len(checks) >= MAX_IMB_CHECKS:
+            break
+        if base_url in seen:
+            continue
+        seen.add(base_url)
+
+        ok, status, ctype = verify_image_url(scraper, base_url)
+        checks.append({"url": base_url, "status": status, "content_type": ctype, "ok": ok})
+        if ok:
+            return base_url, checks
+
+        if (
+            status in {403, 404}
+            and re.search(r"/0\.jpg(?=\?|$)", base_url, flags=re.IGNORECASE)
+            and len(checks) < MAX_IMB_CHECKS
+        ):
+            alt_url = re.sub(r"/0\.jpg(?=\?|$)", "/1.jpg", base_url, flags=re.IGNORECASE)
+            if alt_url not in seen:
+                seen.add(alt_url)
+                alt_ok, alt_status, alt_ctype = verify_image_url(scraper, alt_url)
+                checks.append({
+                    "url": alt_url,
+                    "status": alt_status,
+                    "content_type": alt_ctype,
+                    "ok": alt_ok,
+                })
+                if alt_ok:
+                    return alt_url, checks
+
+    return None, checks
+
+
 def pick_scene_posters(
+    scraper: requests.Session,
     page_imgs: list[str],
     scene_id: str,
     fallback_poster: str | None = None,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, dict[str, Any]]:
     media_imgs = [u for u in dedupe_strings(page_imgs) if is_scene_media_url(u)]
 
     # Data18 7-digit IDs (e.g., 3138053) often use the last 6 digits (138053) in CDN paths.
@@ -312,36 +399,138 @@ def pick_scene_posters(
         path = urlparse(u).path
         return any(re.search(rf"(?<!\d){re.escape(k)}(?!\d)", path) for k in id_keys)
 
-    def thumb_rank(u: str) -> int:
-        m = re.search(r"/media/t/(\d+)/", urlparse(u).path.lower())
-        return int(m.group(1)) if m else 0
-
     id_media = [u for u in media_imgs if matches_id(u)]
     pool = id_media or media_imgs
 
-    thumbs = sorted(
-        [u for u in pool if "/media/t/" in urlparse(u).path.lower()],
-        key=thumb_rank,
-        reverse=True,
-    )
-    fulls = [u for u in pool if "/media/t/" not in urlparse(u).path.lower()]
+    imb_all = [u for u in media_imgs if urlparse(u).netloc.lower() == "imb.dt18.com"]
+    # Keep imb candidates strictly ID-matched to avoid picking a related scene's cover.
+    imb_candidates = [u for u in id_media if urlparse(u).netloc.lower() == "imb.dt18.com"]
+    cdn_fulls = [
+        u for u in pool
+        if urlparse(u).netloc.lower() != "imb.dt18.com" and "/media/t/" not in urlparse(u).path.lower()
+    ]
+    thumbs = [
+        u for u in pool
+        if urlparse(u).netloc.lower() != "imb.dt18.com" and "/media/t/" in urlparse(u).path.lower()
+    ]
 
     valid_fallback = fallback_poster if fallback_poster and is_scene_media_url(fallback_poster) else None
     if valid_fallback:
-        if "/media/t/" in urlparse(valid_fallback).path.lower():
-            if not thumbs:
+        fb_parsed = urlparse(valid_fallback)
+        if fb_parsed.netloc.lower() == "imb.dt18.com":
+            if matches_id(valid_fallback) and valid_fallback not in imb_candidates:
+                imb_candidates.append(valid_fallback)
+        elif "/media/t/" in fb_parsed.path.lower():
+            if valid_fallback not in thumbs:
                 thumbs.append(valid_fallback)
-        elif not fulls:
-            fulls.append(valid_fallback)
+        elif valid_fallback not in cdn_fulls:
+            cdn_fulls.append(valid_fallback)
 
-    poster_url = (thumbs[0] if thumbs else None) or (fulls[0] if fulls else None) or valid_fallback
-    hd_poster_url = (fulls[0] if fulls else None) or poster_url
+    thumbs.sort(key=thumb_priority)
+    verified_imb, imb_checks = resolve_verified_imb(scraper, imb_candidates)
+
+    # Catalog poster prefers mid-res cdn.dt18.com/media/scenes/..., then t/3 -> t/4 -> t/5.
+    poster_url = (
+        (cdn_fulls[0] if cdn_fulls else None)
+        or (thumbs[0] if thumbs else None)
+        or verified_imb
+    )
+    # Detail background prefers verified high-res imb.dt18.com, then mid-res, then thumbs.
+    hd_poster_url = (
+        verified_imb
+        or (cdn_fulls[0] if cdn_fulls else None)
+        or (thumbs[0] if thumbs else None)
+        or poster_url
+    )
 
     if not poster_url and fallback_poster and is_usable_image_url(fallback_poster):
         poster_url = fallback_poster
     if not hd_poster_url:
         hd_poster_url = poster_url
-    return poster_url, hd_poster_url
+
+    img_debug = {
+        "imb_imgs": imb_all[:6],
+        "imb_matched": imb_candidates[:6],
+        "verified_imb": verified_imb,
+        "imb_checks": imb_checks,
+    }
+    return poster_url, hd_poster_url, img_debug
+
+
+def truncate_synopsis(text: str, limit: int = SYNOPSIS_MAX_LEN) -> str:
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return clipped or text[:limit]
+
+
+def clean_synopsis_candidate(raw: Any) -> str | None:
+    if not raw:
+        return None
+    text = str(raw)
+    if "<" in text and ">" in text:
+        text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+    text = clean_text(text)
+    if len(text) < 40 or len(text) > 4000:
+        return None
+    low = text.lower()
+    if re.match(r"^(?:watch|free porn|stream|find|data18)\b", low) and "data18" in low:
+        return None
+    if low.startswith("data18"):
+        return None
+    return truncate_synopsis(text)
+
+
+def extract_synopsis(soup: BeautifulSoup, ld_objs: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+    # 1. JSON-LD description
+    for obj in ld_objs:
+        t = obj.get("@type")
+        types = t if isinstance(t, list) else [t]
+        type_str = " ".join(str(x) for x in types if x).lower()
+        if any(k in type_str for k in ("video", "movie", "creativework")):
+            cleaned = clean_synopsis_candidate(obj.get("description"))
+            if cleaned:
+                return cleaned, "json-ld"
+
+    # 2. Explicit storyline / description containers
+    for sel in (
+        "[itemprop='description']",
+        ".scene-description",
+        ".storyline",
+        "#description",
+        ".description",
+        "#story",
+        ".story",
+    ):
+        for el in soup.select(sel):
+            cleaned = clean_synopsis_candidate(el.get_text(" ", strip=True))
+            if cleaned:
+                return cleaned, f"css:{sel}"
+
+    # 3. Labeled Story / Description / Synopsis blocks
+    for tag in soup.find_all(["b", "strong"]):
+        lbl_raw = clean_text(tag.get_text(" ", strip=True))
+        lbl = lbl_raw.rstrip(":").lower()
+        if lbl in SYNOPSIS_LABELS and tag.parent:
+            parent_txt = clean_text(tag.parent.get_text(" ", strip=True))
+            if len(parent_txt) <= 2500:
+                stripped = re.sub(rf"^{re.escape(lbl_raw)}\s*:?\s*", "", parent_txt, flags=re.IGNORECASE)
+                cleaned = clean_synopsis_candidate(stripped)
+                if cleaned:
+                    return cleaned, f"label:{lbl}"
+
+    # 4. Meta description fallback
+    for attrs, source in (
+        ({"name": "description"}, "meta:description"),
+        ({"property": "og:description"}, "meta:og:description"),
+    ):
+        meta = soup.find("meta", attrs=attrs)
+        if meta and meta.get("content"):
+            cleaned = clean_synopsis_candidate(meta["content"])
+            if cleaned:
+                return cleaned, source
+
+    return None, None
 
 
 def is_performer_profile_href(href: str) -> bool:
@@ -478,7 +667,11 @@ def parse_listing_candidates(html_text: str, base_url: str) -> list[dict[str, An
                         fallback_img = full_img
 
             card_text = clean_text(card.get_text(" ", strip=True))
-            raw_title = best_a.get("title") or (img.get("alt") if img else "") or best_a.get_text(" ", strip=True)
+            raw_title = (
+                best_a.get("title")
+                or (img.get("alt") if img else "")
+                or best_a.get_text(" ", strip=True)
+            )
             fallback_title = clean_title(raw_title)
             if fallback_title.lower() in {"play scene trailer", ""}:
                 fallback_title = ""
@@ -535,7 +728,9 @@ def parse_listing_candidates(html_text: str, base_url: str) -> list[dict[str, An
             "list_id": extract_list_id_near(a),
             "release_date": None,
             "data18_url": f"{parsed.scheme}://{parsed.netloc}{parsed.path}",
-            "fallback_title": clean_title(a.get("title") or (img.get("alt") if img else "") or a.get_text(" ", strip=True)) or None,
+            "fallback_title": clean_title(
+                a.get("title") or (img.get("alt") if img else "") or a.get_text(" ", strip=True)
+            ) or None,
             "fallback_poster": fallback_img or None,
             "fallback_cast": [],
             "fallback_studio": None,
@@ -577,7 +772,11 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
         if not field or not container:
             return
         if field == "cast_names":
-            links = [a.get_text(" ", strip=True) for a in container.find_all("a") if is_performer_profile_href(a.get("href") or "")]
+            links = [
+                a.get_text(" ", strip=True)
+                for a in container.find_all("a")
+                if is_performer_profile_href(a.get("href") or "")
+            ]
             if links:
                 found[field] = dedupe_strings([n for n in links if is_clean_cast_name(n)])
             return
@@ -677,7 +876,13 @@ def fetch_scene_detail(
         title = (
             clean_title(h1.get_text(" ", strip=True) if h1 else "")
             or clean_title(meta_content("property", "og:title"))
-            or clean_title(re.sub(r"\(\d{4}\)\s*\|.*$", "", soup.title.get_text(" ", strip=True) if soup.title else ""))
+            or clean_title(
+                re.sub(
+                    r"\(\d{4}\)\s*\|.*$",
+                    "",
+                    soup.title.get_text(" ", strip=True) if soup.title else "",
+                )
+            )
             or clean_title(candidate.get("fallback_title") or "")
         )
 
@@ -687,18 +892,34 @@ def fetch_scene_detail(
             or parse_date(meta_content("itemprop", "datePublished"))
         )
 
-    # Collect scene media images strictly from /media/.../scenes/ paths (never /images/ UI icons)
+    # Collect scene media images (both cdn.dt18.com /media/.../scenes/ and imb.dt18.com)
     page_imgs: list[str] = list(ld_images)
     og_img = meta_content("property", "og:image")
     if og_img:
         page_imgs.append(urljoin(final_url, og_img))
     for img in soup.find_all("img"):
-        src = (img.get("data-src") or img.get("src") or "").strip()
-        if not src:
-            continue
-        page_imgs.append(urljoin(final_url, src))
+        for attr in ("data-src", "data-original", "data-full", "src"):
+            src = (img.get(attr) or "").strip()
+            if src:
+                page_imgs.append(urljoin(final_url, src))
+    for video in soup.find_all("video"):
+        v_poster = (video.get("poster") or "").strip()
+        if v_poster:
+            page_imgs.append(urljoin(final_url, v_poster))
+    for imb_url in re.findall(
+        r"https?://imb\.dt18\.com/[^\s\"'<>\\;,)]+",
+        html_text.replace(r"\/", "/"),
+        flags=re.IGNORECASE,
+    ):
+        page_imgs.append(imb_url)
 
-    poster_url, hd_poster_url = pick_scene_posters(page_imgs, scene_id, candidate.get("fallback_poster"))
+    poster_url, hd_poster_url, img_debug = pick_scene_posters(
+        scraper,
+        page_imgs,
+        scene_id,
+        candidate.get("fallback_poster"),
+    )
+    synopsis, synopsis_source = extract_synopsis(soup, ld_objs)
 
     if labeled.get("cast_names"):
         cast_names.extend(labeled["cast_names"])
@@ -716,7 +937,9 @@ def fetch_scene_detail(
             studio = txt
         elif not site and is_single_segment_path(href, "sites"):
             site = txt
-        elif not webserie and (is_single_segment_path(href, "webseries") or is_single_segment_path(href, "series")):
+        elif not webserie and (
+            is_single_segment_path(href, "webseries") or is_single_segment_path(href, "series")
+        ):
             if not re.match(r"^\d+\s+movies?$", txt, re.I):
                 webserie = txt
         elif not network and is_single_segment_path(href, "networks"):
@@ -745,11 +968,18 @@ def fetch_scene_detail(
         "site": site or None,
         "network": network or None,
         "media_group": media_group or None,
+        "synopsis": synopsis,
     }
     debug: dict[str, Any] = {
         "http_status": status,
         "page_title": clean_text(soup.title.get_text(" ", strip=True) if soup.title else ""),
         "scene_media_imgs": [u for u in dedupe_strings(page_imgs) if is_scene_media_url(u)][:6],
+        "imb_imgs": img_debug["imb_imgs"],
+        "imb_matched": img_debug["imb_matched"],
+        "verified_imb": img_debug["verified_imb"],
+        "imb_checks": img_debug["imb_checks"],
+        "synopsis_source": synopsis_source,
+        "synopsis_preview": (synopsis or "")[:160],
     }
     if include_samples:
         debug["sample_org_and_cast_links"] = org_samples
@@ -771,13 +1001,31 @@ def build_search_text(row: dict[str, Any]) -> str:
 
 
 def normalize_row(raw: dict[str, Any], now_iso: str) -> dict[str, Any]:
-    row = {col: raw.get(col) for col in SCENE_COLUMNS}
+    row = {col: raw.get(col) for col in SCENE_COLUMNS if col != "synopsis"}
     row["scene_id"] = str(raw["scene_id"]).strip()
     row["list_id"] = int(raw["list_id"]) if raw.get("list_id") is not None else None
     row["cast_names"] = [str(c).strip() for c in (raw.get("cast_names") or []) if c and str(c).strip()]
+    synopsis = clean_text(raw.get("synopsis"))
+    if synopsis:
+        row["synopsis"] = synopsis
     row["search_text"] = build_search_text(row)
     row["ingested_at"] = now_iso
     return row
+
+
+def _post_upsert_batch(sb: requests.Session, url: str, headers: dict[str, str], chunk: list[dict[str, Any]], label: str) -> None:
+    for attempt in range(1, 4):
+        res = sb.post(url, headers=headers, json=chunk, timeout=REQUEST_TIMEOUT)
+        if res.status_code in {429, 500, 502, 503, 504} and attempt < 3:
+            wait = attempt * 3
+            print(f"[warn] Supabase HTTP {res.status_code}; retrying in {wait}s...")
+            time.sleep(wait)
+            continue
+        if res.status_code >= 400:
+            print(f"[error] Supabase HTTP {res.status_code}: {res.text[:1000]}")
+        res.raise_for_status()
+        break
+    print(f"[upsert] Sent {label} ({len(chunk)} row(s))")
 
 
 def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
@@ -788,7 +1036,10 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
     deduped: dict[str, dict[str, Any]] = {}
     for raw in rows:
         if not raw.get("scene_id") or not raw.get("title"):
-            print(f"[skip] Incomplete scene missing scene_id/title: {raw.get('scene_id')} {raw.get('data18_url')}")
+            print(
+                f"[skip] Incomplete scene missing scene_id/title: "
+                f"{raw.get('scene_id')} {raw.get('data18_url')}"
+            )
             continue
         norm = normalize_row(raw, now_iso)
         deduped[norm["scene_id"]] = norm
@@ -804,25 +1055,24 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
     url = f"{SUPABASE_URL}/rest/v1/scenes?on_conflict=scene_id"
     headers = {"Prefer": "resolution=merge-duplicates,return=minimal"}
 
-    for i in range(0, len(items), BATCH_SIZE):
-        chunk = items[i : i + BATCH_SIZE]
-        for attempt in range(1, 4):
-            res = sb.post(url, headers=headers, json=chunk, timeout=REQUEST_TIMEOUT)
-            if res.status_code in {429, 500, 502, 503, 504} and attempt < 3:
-                wait = attempt * 3
-                print(f"[warn] Supabase HTTP {res.status_code}; retrying in {wait}s...")
-                time.sleep(wait)
-                continue
-            if res.status_code >= 400:
-                print(f"[error] Supabase HTTP {res.status_code}: {res.text[:1000]}")
-            res.raise_for_status()
-            break
-        print(f"[upsert] Sent batch {i // BATCH_SIZE + 1} ({len(chunk)} row(s))")
+    # Separate rows with and without synopsis so PostgREST doesn't send null
+    # for missing synopses (which could overwrite an already-saved value).
+    groups = (
+        ("with-synopsis", [item for item in items if "synopsis" in item]),
+        ("no-synopsis", [item for item in items if "synopsis" not in item]),
+    )
+    for group_name, group_items in groups:
+        for i in range(0, len(group_items), BATCH_SIZE):
+            chunk = group_items[i : i + BATCH_SIZE]
+            _post_upsert_batch(sb, url, headers, chunk, f"{group_name} batch {i // BATCH_SIZE + 1}")
 
     return len(items)
 
 
-def _inspect_listing_source(scraper: requests.Session, url: str) -> tuple[str, BeautifulSoup, list[dict[str, Any]]]:
+def _inspect_listing_source(
+    scraper: requests.Session,
+    url: str,
+) -> tuple[str, BeautifulSoup, list[dict[str, Any]]]:
     status, final_url, html_text = fetch_html(scraper, url)
     soup = BeautifulSoup(html_text, "html.parser")
     page_title = clean_text(soup.title.get_text(" ", strip=True) if soup.title else "")
@@ -881,7 +1131,8 @@ def main() -> int:
     max_list_id, known_ids = get_watermark(sb)
     print(
         f"[start] max_list_id={max_list_id} known_ids={len(known_ids)} "
-        f"max_pages={MAX_PAGES} max_scenes={MAX_SCENES_PER_RUN} dry_run={DRY_RUN}"
+        f"max_pages={MAX_PAGES} max_scenes={MAX_SCENES_PER_RUN} "
+        f"verify_imb={VERIFY_IMB} dry_run={DRY_RUN}"
     )
 
     new_candidates: list[dict[str, Any]] = []
@@ -910,7 +1161,9 @@ def main() -> int:
         seen_page_heads.add(head_id)
 
         extracted_lids = [c["list_id"] for c in candidates if c.get("list_id") is not None]
-        reliable_list_ids = len(extracted_lids) == len(candidates) and len(set(extracted_lids)) == len(extracted_lids)
+        reliable_list_ids = (
+            len(extracted_lids) == len(candidates) and len(set(extracted_lids)) == len(extracted_lids)
+        )
 
         unseen_on_page = 0
         for c in candidates:
@@ -941,13 +1194,15 @@ def main() -> int:
     total_new = len(new_candidates)
     for idx, cand in enumerate(new_candidates):
         try:
-            row, _ = fetch_scene_detail(scraper, cand)
+            row, debug = fetch_scene_detail(scraper, cand)
             if row.get("list_id") is None:
                 row["list_id"] = max_list_id + (total_new - idx)
             parsed_rows.append(row)
+            has_imb = "yes" if debug.get("verified_imb") else "no"
+            has_syn = "yes" if row.get("synopsis") else "no"
             print(
                 f"[detail {idx + 1}/{total_new}] {row['scene_id']} | list_id={row['list_id']} | "
-                f"{row['release_date']} | {row['title']}"
+                f"{row['release_date']} | imb={has_imb} syn={has_syn} | {row['title']}"
             )
         except Exception as err:
             print(f"[warn] Skipping {cand['data18_url']}: {err}")
