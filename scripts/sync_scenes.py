@@ -479,6 +479,10 @@ def clean_synopsis_candidate(raw: Any) -> str | None:
     if "<" in text and ">" in text:
         text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
     text = clean_text(text)
+    text = re.sub(r"^[\s\-–—•·:]+", "", text)
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"\s+\)", ")", text)
+    text = re.sub(r"\s+([.,!?;:])", r"\1", text)
     if len(text) < 40 or len(text) > 4000:
         return None
     low = text.lower()
