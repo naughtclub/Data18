@@ -1,4 +1,2 @@
 requests>=2.32.0
-# Add whatever your existing parser uses, e.g.:
-# beautifulsoup4>=4.12.0
-# lxml>=5.0.0
+beautifulsoup4>=4.12.0
