@@ -8,12 +8,13 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+import psycopg
 import requests
 from bs4 import BeautifulSoup
 
 # ─── Config (all overridable via GitHub Actions env / secrets) ───
-SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
-SUPABASE_SECRET_KEY = os.environ["SUPABASE_SECRET_KEY"].strip()
+AIVEN_URI = (os.environ.get("AIVEN_URI") or os.environ.get("DATABASE_URL") or "").strip()
+CDN_PREFIX = "https://cdn.dt18.com/media/scenes/"
 
 AGE_GATE_URL = "https://www.data18.com/sys/captcha"
 FALLBACK_LOAD_URL = "https://www.data18.com/sys/load/pages/1/1/0/index/null/1/0"
@@ -48,7 +49,6 @@ SCENE_COLUMNS = (
     "release_date",
     "poster_url",
     "hd_poster_url",
-    "data18_url",
     "cast_names",
     "studio",
     "webserie",
@@ -59,6 +59,26 @@ SCENE_COLUMNS = (
     "search_text",
     "ingested_at",
 )
+
+UPSERT_SQL = f"""
+INSERT INTO public.scenes ({", ".join(SCENE_COLUMNS)})
+VALUES ({", ".join(["%s"] * len(SCENE_COLUMNS))})
+ON CONFLICT (scene_id) DO UPDATE SET
+    list_id       = EXCLUDED.list_id,
+    title         = EXCLUDED.title,
+    release_date  = COALESCE(EXCLUDED.release_date, public.scenes.release_date),
+    poster_url    = COALESCE(EXCLUDED.poster_url, public.scenes.poster_url),
+    hd_poster_url = COALESCE(EXCLUDED.hd_poster_url, public.scenes.hd_poster_url),
+    cast_names    = EXCLUDED.cast_names,
+    studio        = COALESCE(EXCLUDED.studio, public.scenes.studio),
+    webserie      = COALESCE(EXCLUDED.webserie, public.scenes.webserie),
+    site          = COALESCE(EXCLUDED.site, public.scenes.site),
+    network       = COALESCE(EXCLUDED.network, public.scenes.network),
+    media_group   = COALESCE(EXCLUDED.media_group, public.scenes.media_group),
+    synopsis      = COALESCE(EXCLUDED.synopsis, public.scenes.synopsis),
+    search_text   = EXCLUDED.search_text,
+    ingested_at   = EXCLUDED.ingested_at
+"""
 
 BAD_SUBPATH_WORDS = ("/gallery", "/images", "/reviews", "/comments", "/forum", "/cast", "/edit")
 BAD_IMG_WORDS = ("logo", "favicon", "avatar", "placeholder", "banner", "sprite", "1x1", "icon-", "close_")
@@ -130,57 +150,37 @@ def make_scraper_session() -> requests.Session:
     return session
 
 
-def make_supabase_session() -> requests.Session:
-    """Dedicated non-browser session for Supabase (avoids 401 on sb_secret_ keys)."""
-    if SUPABASE_SECRET_KEY.startswith("sb_publishable_"):
-        raise RuntimeError(
-            "SUPABASE_SECRET_KEY is a publishable key (sb_publishable_...). "
-            "Use the Secret key (sb_secret_...) or legacy service_role key."
-        )
-    if SUPABASE_SECRET_KEY.startswith("eyJ") and SUPABASE_SECRET_KEY.count(".") == 2:
-        import base64
-
-        payload_b64 = SUPABASE_SECRET_KEY.split(".")[1]
-        payload_b64 += "=" * (-len(payload_b64) % 4)
-        try:
-            role = json.loads(base64.urlsafe_b64decode(payload_b64)).get("role")
-        except Exception:
-            role = None
-        if role == "anon":
-            raise RuntimeError(
-                "SUPABASE_SECRET_KEY is a legacy anon key (role=anon). "
-                "Use the Secret key (sb_secret_...) or legacy service_role key."
-            )
-
-    session = requests.Session()
-    headers = {
-        "apikey": SUPABASE_SECRET_KEY,
-        "Content-Type": "application/json",
-        "User-Agent": "stream18-sync/1.0",
-    }
-    if not SUPABASE_SECRET_KEY.startswith("sb_"):
-        headers["Authorization"] = f"Bearer {SUPABASE_SECRET_KEY}"
-    session.headers.update(headers)
-    return session
+def make_db_connection() -> psycopg.Connection:
+    """Direct single Postgres connection to Aiven."""
+    if not AIVEN_URI:
+        raise RuntimeError("Missing AIVEN_URI (or DATABASE_URL) environment variable.")
+    return psycopg.connect(AIVEN_URI, connect_timeout=15)
 
 
-def get_watermark(sb: requests.Session) -> tuple[int, set[str]]:
+def strip_cdn_prefix(val: str | None) -> str | None:
+    if isinstance(val, str) and val.startswith(CDN_PREFIX):
+        return val[len(CDN_PREFIX):]
+    return val
+
+
+def get_watermark(db: psycopg.Connection) -> tuple[int, set[str]]:
     """Fetch highest list_id and up to 1,000 existing scene_ids from public.scenes."""
-    url = (
-        f"{SUPABASE_URL}/rest/v1/scenes"
-        "?select=scene_id,list_id&order=list_id.desc.nullslast&limit=1000"
-    )
-    res = sb.get(url, timeout=REQUEST_TIMEOUT)
-    res.raise_for_status()
-    rows = res.json()
+    with db.cursor() as cur:
+        cur.execute(
+            """
+            SELECT scene_id, list_id
+            FROM public.scenes
+            ORDER BY list_id DESC NULLS LAST
+            LIMIT 1000
+            """
+        )
+        rows = cur.fetchall()
 
     max_list_id = 0
     seen_ids: set[str] = set()
-    for row in rows:
-        sid = row.get("scene_id")
+    for sid, lid in rows:
         if sid is not None:
             seen_ids.add(str(sid).strip())
-        lid = row.get("list_id")
         if lid is not None:
             try:
                 max_list_id = max(max_list_id, int(lid))
@@ -393,7 +393,6 @@ def pick_scene_posters(
 ) -> tuple[str | None, str | None, dict[str, Any]]:
     media_imgs = [u for u in dedupe_strings(page_imgs) if is_scene_media_url(u)]
 
-    # Data18 7-digit IDs (e.g., 3138053) often use the last 6 digits (138053) in CDN paths.
     id_keys = [scene_id]
     if len(scene_id) > 6:
         id_keys.append(scene_id[-6:])
@@ -406,7 +405,6 @@ def pick_scene_posters(
     pool = id_media or media_imgs
 
     imb_all = [u for u in media_imgs if urlparse(u).netloc.lower() == "imb.dt18.com"]
-    # Keep imb candidates strictly ID-matched to avoid picking a related scene's cover.
     imb_candidates = [u for u in id_media if urlparse(u).netloc.lower() == "imb.dt18.com"]
     cdn_fulls = [
         u for u in pool
@@ -432,13 +430,11 @@ def pick_scene_posters(
     thumbs.sort(key=thumb_priority)
     verified_imb, imb_checks = resolve_verified_imb(scraper, imb_candidates)
 
-    # Catalog poster prefers mid-res cdn.dt18.com/media/scenes/..., then t/3 -> t/4 -> t/5.
     poster_url = (
         (cdn_fulls[0] if cdn_fulls else None)
         or (thumbs[0] if thumbs else None)
         or verified_imb
     )
-    # Detail background prefers verified high-res imb.dt18.com, then mid-res, then thumbs.
     hd_poster_url = (
         verified_imb
         or (cdn_fulls[0] if cdn_fulls else None)
@@ -529,7 +525,6 @@ def _text_after_label_tag(tag: Any, lbl_raw: str) -> str:
     if len(combined) >= 40:
         return combined
 
-    # Fallback if the body sits inside a wrapper container after the label
     if tag.parent:
         parent_txt = clean_text(tag.parent.get_text(" ", strip=True))
         if len(parent_txt) <= 2500:
@@ -540,7 +535,6 @@ def _text_after_label_tag(tag: Any, lbl_raw: str) -> str:
 
 
 def extract_synopsis(soup: BeautifulSoup, ld_objs: list[dict[str, Any]]) -> tuple[str | None, str | None]:
-    # 1. JSON-LD description
     for obj in ld_objs:
         t = obj.get("@type")
         types = t if isinstance(t, list) else [t]
@@ -550,7 +544,6 @@ def extract_synopsis(soup: BeautifulSoup, ld_objs: list[dict[str, Any]]) -> tupl
             if cleaned:
                 return cleaned, "json-ld"
 
-    # 2. Explicit storyline / description containers
     for sel in (
         "[itemprop='description']",
         ".scene-description",
@@ -565,7 +558,6 @@ def extract_synopsis(soup: BeautifulSoup, ld_objs: list[dict[str, Any]]) -> tupl
             if cleaned:
                 return cleaned, f"css:{sel}"
 
-    # 3. Labeled blocks: prefer scene Story/Description before Movie Description
     fallback_hit: tuple[str, str] | None = None
     for tag in soup.find_all(["b", "strong", "span", "h2", "h3", "h4"]):
         lbl_raw = clean_text(tag.get_text(" ", strip=True))
@@ -585,7 +577,6 @@ def extract_synopsis(soup: BeautifulSoup, ld_objs: list[dict[str, Any]]) -> tupl
     if fallback_hit:
         return fallback_hit
 
-    # 4. Meta description fallback
     for attrs, source in (
         ({"name": "description"}, "meta:description"),
         ({"property": "og:description"}, "meta:og:description"),
@@ -699,7 +690,6 @@ def parse_listing_candidates(html_text: str, base_url: str) -> list[dict[str, An
                 if not match:
                     continue
 
-                # Strongly prefer the real card link (no #trailer / #image fragment) and one with an <img>
                 score = 0
                 if not parsed.fragment:
                     score += 10
@@ -759,7 +749,6 @@ def parse_listing_candidates(html_text: str, base_url: str) -> list[dict[str, An
             })
         return candidates
 
-    # Generic fallback if listing HTML doesn't use div#itemNNNNNN
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         if not href or href.startswith(("#", "javascript:", "mailto:")):
@@ -958,7 +947,6 @@ def fetch_scene_detail(
             or parse_date(meta_content("itemprop", "datePublished"))
         )
 
-    # Collect scene media images (both cdn.dt18.com /media/.../scenes/ and imb.dt18.com)
     page_imgs: list[str] = list(ld_images)
     og_img = meta_content("property", "og:image")
     if og_img:
@@ -1027,7 +1015,6 @@ def fetch_scene_detail(
         "release_date": release_date,
         "poster_url": poster_url,
         "hd_poster_url": hd_poster_url,
-        "data18_url": final_url.split("#")[0].split("?")[0],
         "cast_names": cast_names,
         "studio": studio or None,
         "webserie": webserie or None,
@@ -1067,44 +1054,29 @@ def build_search_text(row: dict[str, Any]) -> str:
 
 
 def normalize_row(raw: dict[str, Any], now_iso: str) -> dict[str, Any]:
-    row = {col: raw.get(col) for col in SCENE_COLUMNS if col != "synopsis"}
+    row = {col: raw.get(col) for col in SCENE_COLUMNS}
     row["scene_id"] = str(raw["scene_id"]).strip()
     row["list_id"] = int(raw["list_id"]) if raw.get("list_id") is not None else None
+    row["poster_url"] = strip_cdn_prefix(raw.get("poster_url"))
+    row["hd_poster_url"] = strip_cdn_prefix(raw.get("hd_poster_url"))
     row["cast_names"] = [str(c).strip() for c in (raw.get("cast_names") or []) if c and str(c).strip()]
-    synopsis = clean_text(raw.get("synopsis"))
-    if synopsis:
-        row["synopsis"] = synopsis
+    row["synopsis"] = clean_text(raw.get("synopsis")) or None
     row["search_text"] = build_search_text(row)
     row["ingested_at"] = now_iso
     return row
 
 
-def _post_upsert_batch(sb: requests.Session, url: str, headers: dict[str, str], chunk: list[dict[str, Any]], label: str) -> None:
-    for attempt in range(1, 4):
-        res = sb.post(url, headers=headers, json=chunk, timeout=REQUEST_TIMEOUT)
-        if res.status_code in {429, 500, 502, 503, 504} and attempt < 3:
-            wait = attempt * 3
-            print(f"[warn] Supabase HTTP {res.status_code}; retrying in {wait}s...")
-            time.sleep(wait)
-            continue
-        if res.status_code >= 400:
-            print(f"[error] Supabase HTTP {res.status_code}: {res.text[:1000]}")
-        res.raise_for_status()
-        break
-    print(f"[upsert] Sent {label} ({len(chunk)} row(s))")
-
-
-def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
+def upsert_scenes(db: psycopg.Connection, rows: list[dict[str, Any]]) -> int:
     if not rows:
         return 0
 
     now_iso = datetime.now(timezone.utc).isoformat()
     deduped: dict[str, dict[str, Any]] = {}
     for raw in rows:
-        if not raw.get("scene_id") or not raw.get("title"):
+        if not raw.get("scene_id") or not raw.get("title") or raw.get("list_id") is None:
             print(
-                f"[skip] Incomplete scene missing scene_id/title: "
-                f"{raw.get('scene_id')} {raw.get('data18_url')}"
+                f"[skip] Incomplete scene missing scene_id/title/list_id: "
+                f"{raw.get('scene_id')} {raw.get('title')}"
             )
             continue
         norm = normalize_row(raw, now_iso)
@@ -1118,19 +1090,13 @@ def upsert_scenes(sb: requests.Session, rows: list[dict[str, Any]]) -> int:
         print(f"[DRY_RUN] Would upsert {len(items)} scene(s). Sample:\n{json.dumps(items[0], indent=2)}")
         return len(items)
 
-    url = f"{SUPABASE_URL}/rest/v1/scenes?on_conflict=scene_id"
-    headers = {"Prefer": "resolution=merge-duplicates,return=minimal"}
-
-    # Separate rows with and without synopsis so PostgREST doesn't send null
-    # for missing synopses (which could overwrite an already-saved value).
-    groups = (
-        ("with-synopsis", [item for item in items if "synopsis" in item]),
-        ("no-synopsis", [item for item in items if "synopsis" not in item]),
-    )
-    for group_name, group_items in groups:
-        for i in range(0, len(group_items), BATCH_SIZE):
-            chunk = group_items[i : i + BATCH_SIZE]
-            _post_upsert_batch(sb, url, headers, chunk, f"{group_name} batch {i // BATCH_SIZE + 1}")
+    with db.cursor() as cur:
+        for i in range(0, len(items), BATCH_SIZE):
+            chunk = items[i : i + BATCH_SIZE]
+            values = [tuple(item[col] for col in SCENE_COLUMNS) for item in chunk]
+            cur.executemany(UPSERT_SQL, values)
+            db.commit()
+            print(f"[upsert] Committed batch {i // BATCH_SIZE + 1} ({len(chunk)} row(s))")
 
     return len(items)
 
@@ -1171,7 +1137,6 @@ def run_inspect(scraper: requests.Session) -> int:
             f"title={c['fallback_title']!r} poster={c['fallback_poster']!r}"
         )
 
-    # Check whether ?page=2 advances to older scenes or repeats page 1
     p2_url = build_listing_url(2)
     _, _, p2_candidates = _inspect_listing_source(scraper, p2_url)
     if p2_candidates:
@@ -1188,95 +1153,95 @@ def run_inspect(scraper: requests.Session) -> int:
 
 
 def main() -> int:
-    sb = make_supabase_session()
     scraper = make_scraper_session()
 
     if INSPECT_ONLY:
         return run_inspect(scraper)
 
-    max_list_id, known_ids = get_watermark(sb)
-    print(
-        f"[start] max_list_id={max_list_id} known_ids={len(known_ids)} "
-        f"max_pages={MAX_PAGES} max_scenes={MAX_SCENES_PER_RUN} "
-        f"verify_imb={VERIFY_IMB} dry_run={DRY_RUN}"
-    )
-
-    new_candidates: list[dict[str, Any]] = []
-    seen_page_heads: set[str] = set()
-
-    for page in range(1, MAX_PAGES + 1):
-        listing_url = build_listing_url(page)
-        status, final_url, html_text = fetch_html(scraper, listing_url)
-        if looks_blocked(status, html_text):
-            print(f"[blocked] HTTP {status} on {final_url}. Snippet: {clean_text(html_text[:300])}")
-            return 1
-        if status != 200:
-            print(f"[error] HTTP {status} on {final_url}")
-            return 1
-
-        candidates = parse_listing_candidates(html_text, final_url)
-        print(f"[page {page}] found {len(candidates)} scene link(s) at {final_url}")
-        if not candidates:
-            print("[stop] No scene links matched; run with INSPECT_ONLY=true to check.")
-            break
-
-        head_id = candidates[0]["scene_id"]
-        if head_id in seen_page_heads:
-            print(f"[stop] Page {page} repeated head scene_id={head_id}; pagination URL needs adjustment.")
-            break
-        seen_page_heads.add(head_id)
-
-        extracted_lids = [c["list_id"] for c in candidates if c.get("list_id") is not None]
-        reliable_list_ids = (
-            len(extracted_lids) == len(candidates) and len(set(extracted_lids)) == len(extracted_lids)
+    with make_db_connection() as db:
+        max_list_id, known_ids = get_watermark(db)
+        print(
+            f"[start] max_list_id={max_list_id} known_ids={len(known_ids)} "
+            f"max_pages={MAX_PAGES} max_scenes={MAX_SCENES_PER_RUN} "
+            f"verify_imb={VERIFY_IMB} dry_run={DRY_RUN}"
         )
 
-        unseen_on_page = 0
-        for c in candidates:
-            if c["scene_id"] in known_ids:
-                continue
-            if reliable_list_ids and max_list_id and c.get("list_id") and c["list_id"] <= max_list_id:
-                continue
-            known_ids.add(c["scene_id"])
-            new_candidates.append(c)
-            unseen_on_page += 1
-            if len(new_candidates) >= MAX_SCENES_PER_RUN:
+        new_candidates: list[dict[str, Any]] = []
+        seen_page_heads: set[str] = set()
+
+        for page in range(1, MAX_PAGES + 1):
+            listing_url = build_listing_url(page)
+            status, final_url, html_text = fetch_html(scraper, listing_url)
+            if looks_blocked(status, html_text):
+                print(f"[blocked] HTTP {status} on {final_url}. Snippet: {clean_text(html_text[:300])}")
+                return 1
+            if status != 200:
+                print(f"[error] HTTP {status} on {final_url}")
+                return 1
+
+            candidates = parse_listing_candidates(html_text, final_url)
+            print(f"[page {page}] found {len(candidates)} scene link(s) at {final_url}")
+            if not candidates:
+                print("[stop] No scene links matched; run with INSPECT_ONLY=true to check.")
                 break
 
-        if unseen_on_page == 0:
-            print(f"[stop] All scenes on page {page} are already in Supabase; caught up.")
-            break
-        if len(new_candidates) >= MAX_SCENES_PER_RUN:
-            print(f"[stop] Reached MAX_SCENES_PER_RUN={MAX_SCENES_PER_RUN}.")
-            break
-        if page < MAX_PAGES and PAGE_DELAY_SEC > 0:
-            time.sleep(PAGE_DELAY_SEC)
+            head_id = candidates[0]["scene_id"]
+            if head_id in seen_page_heads:
+                print(f"[stop] Page {page} repeated head scene_id={head_id}; pagination URL needs adjustment.")
+                break
+            seen_page_heads.add(head_id)
 
-    if not new_candidates:
-        print("[done] No new scenes found.")
-        return 0
-
-    parsed_rows: list[dict[str, Any]] = []
-    total_new = len(new_candidates)
-    for idx, cand in enumerate(new_candidates):
-        try:
-            row, debug = fetch_scene_detail(scraper, cand)
-            if row.get("list_id") is None:
-                row["list_id"] = max_list_id + (total_new - idx)
-            parsed_rows.append(row)
-            has_imb = "yes" if debug.get("verified_imb") else "no"
-            has_syn = "yes" if row.get("synopsis") else "no"
-            print(
-                f"[detail {idx + 1}/{total_new}] {row['scene_id']} | list_id={row['list_id']} | "
-                f"{row['release_date']} | imb={has_imb} syn={has_syn} | {row['title']}"
+            extracted_lids = [c["list_id"] for c in candidates if c.get("list_id") is not None]
+            reliable_list_ids = (
+                len(extracted_lids) == len(candidates) and len(set(extracted_lids)) == len(extracted_lids)
             )
-        except Exception as err:
-            print(f"[warn] Skipping {cand['data18_url']}: {err}")
-        if idx + 1 < total_new and DETAIL_DELAY_SEC > 0:
-            time.sleep(DETAIL_DELAY_SEC)
 
-    total = upsert_scenes(sb, parsed_rows)
-    print(f"[done] {'Would upsert' if DRY_RUN else 'Upserted'} {total} new scene(s).")
+            unseen_on_page = 0
+            for c in candidates:
+                if c["scene_id"] in known_ids:
+                    continue
+                if reliable_list_ids and max_list_id and c.get("list_id") and c["list_id"] <= max_list_id:
+                    continue
+                known_ids.add(c["scene_id"])
+                new_candidates.append(c)
+                unseen_on_page += 1
+                if len(new_candidates) >= MAX_SCENES_PER_RUN:
+                    break
+
+            if unseen_on_page == 0:
+                print(f"[stop] All scenes on page {page} are already in Aiven; caught up.")
+                break
+            if len(new_candidates) >= MAX_SCENES_PER_RUN:
+                print(f"[stop] Reached MAX_SCENES_PER_RUN={MAX_SCENES_PER_RUN}.")
+                break
+            if page < MAX_PAGES and PAGE_DELAY_SEC > 0:
+                time.sleep(PAGE_DELAY_SEC)
+
+        if not new_candidates:
+            print("[done] No new scenes found.")
+            return 0
+
+        parsed_rows: list[dict[str, Any]] = []
+        total_new = len(new_candidates)
+        for idx, cand in enumerate(new_candidates):
+            try:
+                row, debug = fetch_scene_detail(scraper, cand)
+                if row.get("list_id") is None:
+                    row["list_id"] = max_list_id + (total_new - idx)
+                parsed_rows.append(row)
+                has_imb = "yes" if debug.get("verified_imb") else "no"
+                has_syn = "yes" if row.get("synopsis") else "no"
+                print(
+                    f"[detail {idx + 1}/{total_new}] {row['scene_id']} | list_id={row['list_id']} | "
+                    f"{row['release_date']} | imb={has_imb} syn={has_syn} | {row['title']}"
+                )
+            except Exception as err:
+                print(f"[warn] Skipping {cand['data18_url']}: {err}")
+            if idx + 1 < total_new and DETAIL_DELAY_SEC > 0:
+                time.sleep(DETAIL_DELAY_SEC)
+
+        total = upsert_scenes(db, parsed_rows)
+        print(f"[done] {'Would upsert' if DRY_RUN else 'Upserted'} {total} new scene(s).")
     return 0
 
 
