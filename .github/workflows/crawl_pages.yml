@@ -56,8 +56,7 @@ jobs:
         id: run_crawl
         continue-on-error: true
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          AIVEN_URI: ${{ secrets.AIVEN_URI }}
           LISTING_PAGE_TEMPLATE: ${{ vars.LISTING_PAGE_TEMPLATE }}
           AUTO_RESUME: ${{ (github.event_name == 'schedule' || inputs.start_page == '') && 'true' || 'false' }}
           VERIFY_IMB: "false"
