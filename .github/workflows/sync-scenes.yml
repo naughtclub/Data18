@@ -1,4 +1,4 @@
-name: Sync Scenes to Supabase
+name: Sync Scenes to Databse
 
 on:
   schedule:
