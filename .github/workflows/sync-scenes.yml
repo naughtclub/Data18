@@ -54,8 +54,7 @@ jobs:
 
       - name: Run scene sync
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          AIVEN_URI: ${{ secrets.AIVEN_URI }}
           INSPECT_ONLY: ${{ inputs.inspect_only || 'false' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           MAX_PAGES: ${{ inputs.max_pages || '3' }}
