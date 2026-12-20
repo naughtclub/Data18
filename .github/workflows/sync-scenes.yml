@@ -1,4 +1,4 @@
-name: Sync Scenes to Databse
+name: Sync Latest Scenes to Databse
 
 on:
   schedule:
