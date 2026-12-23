@@ -35,6 +35,7 @@ PAGE_DELAY_SEC = float(os.environ.get("PAGE_DELAY_SEC", "2.0"))
 DETAIL_DELAY_SEC = float(os.environ.get("DETAIL_DELAY_SEC", "1.0"))
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
 INSPECT_ONLY = os.environ.get("INSPECT_ONLY", "false").strip().lower() in {"1", "true", "yes"}
+INSPECT_SCENE_URL = os.environ.get("INSPECT_SCENE_URL", "").strip()
 VERIFY_IMB = os.environ.get("VERIFY_IMB", "false").strip().lower() in {"1", "true", "yes"}
 MAX_IMB_CHECKS = max(1, int(os.environ.get("MAX_IMB_CHECKS", "4")))
 SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "400")))
@@ -117,6 +118,8 @@ LABEL_FIELD_MAP = {
     "website": "site",
     "webserie": "webserie",
     "webseries": "webserie",
+    "web serie": "webserie",
+    "web series": "webserie",
     "serie": "webserie",
     "series": "webserie",
     "network": "network",
@@ -1109,7 +1112,9 @@ def fetch_scene_detail(
         elif not site and is_single_segment_path(href, "sites"):
             site = txt
         elif not webserie and (
-            is_single_segment_path(href, "webseries") or is_single_segment_path(href, "series")
+            is_single_segment_path(href, "webseries")
+            or is_single_segment_path(href, "webserie")
+            or is_single_segment_path(href, "series")
         ):
             if not re.match(r"^\d+\s+movies?$", txt, re.I):
                 webserie = txt
@@ -1239,6 +1244,15 @@ def _inspect_listing_source(
 
 
 def run_inspect(scraper: requests.Session) -> int:
+    if INSPECT_SCENE_URL:
+        m = SCENE_URL_REGEX.search(urlparse(INSPECT_SCENE_URL).path)
+        scene_id = m.group(1) if m else "0"
+        cand = {"scene_id": scene_id, "list_id": None, "data18_url": INSPECT_SCENE_URL}
+        row, debug = fetch_scene_detail(scraper, cand, include_samples=True)
+        print(f"[inspect:detail_debug] {json.dumps(debug, indent=2)}")
+        print(f"[inspect:detail_parsed] {json.dumps(row, indent=2)}")
+        return 0
+
     final_url, soup, candidates = _inspect_listing_source(scraper, build_listing_url(1))
     if not candidates:
         for alt_url in ("https://www.data18.com/", FALLBACK_LOAD_URL):
@@ -1353,9 +1367,11 @@ def main() -> int:
                 has_imb = "yes" if debug.get("verified_imb") else "no"
                 has_syn = "yes" if row.get("synopsis") else "no"
                 dur_lbl = f"{row['duration_min']}m" if row.get("duration_min") else "-"
+                ws_lbl = row.get("webserie") or "-"
                 print(
                     f"[detail {idx + 1}/{total_new}] {row['scene_id']} | list_id={row['list_id']} | "
-                    f"{row['release_date']} | dur={dur_lbl} | imb={has_imb} syn={has_syn} | {row['title']}"
+                    f"{row['release_date']} | dur={dur_lbl} | imb={has_imb} syn={has_syn} | "
+                    f"ws={ws_lbl} | {row['title']}"
                 )
             except Exception as err:
                 print(f"[warn] Skipping {cand['data18_url']}: {err}")
