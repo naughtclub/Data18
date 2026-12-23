@@ -35,7 +35,7 @@ PAGE_DELAY_SEC = float(os.environ.get("PAGE_DELAY_SEC", "2.0"))
 DETAIL_DELAY_SEC = float(os.environ.get("DETAIL_DELAY_SEC", "1.0"))
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
 INSPECT_ONLY = os.environ.get("INSPECT_ONLY", "false").strip().lower() in {"1", "true", "yes"}
-VERIFY_IMB = os.environ.get("VERIFY_IMB", "true").strip().lower() in {"1", "true", "yes"}
+VERIFY_IMB = os.environ.get("VERIFY_IMB", "false").strip().lower() in {"1", "true", "yes"}
 MAX_IMB_CHECKS = max(1, int(os.environ.get("MAX_IMB_CHECKS", "4")))
 SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "1200")))
 
