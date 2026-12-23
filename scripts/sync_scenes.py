@@ -86,6 +86,21 @@ ON CONFLICT (scene_id) DO UPDATE SET
 BAD_SUBPATH_WORDS = ("/gallery", "/images", "/reviews", "/comments", "/forum", "/cast", "/edit")
 BAD_IMG_WORDS = ("logo", "favicon", "avatar", "placeholder", "banner", "sprite", "1x1", "icon-", "close_")
 EMPTY_FIELD_VALUES = {"n/a", "none", "unknown", "-", "--"}
+BAD_ORG_VALUE_RE = re.compile(
+    r"^\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?|photos?|pics?)$",
+    re.IGNORECASE,
+)
+
+
+def is_clean_org_value(val: str) -> bool:
+    cleaned = clean_text(val)
+    if not cleaned or len(cleaned) > 80:
+        return False
+    if cleaned.lower() in EMPTY_FIELD_VALUES:
+        return False
+    if BAD_ORG_VALUE_RE.match(cleaned):
+        return False
+    return True
 BOT_MARKERS = (
     "just a moment",
     "cf-browser-verification",
@@ -116,10 +131,6 @@ LABEL_FIELD_MAP = {
     "production": "studio",
     "site": "site",
     "website": "site",
-    "webserie": "webserie",
-    "webseries": "webserie",
-    "web serie": "webserie",
-    "web series": "webserie",
     "serie": "webserie",
     "series": "webserie",
     "network": "network",
@@ -299,7 +310,7 @@ def parse_duration_minutes(raw: Any) -> int | None:
     if not text:
         return None
 
-    # ISO-8601 duration (e.g. PT1H12M30S, PT34M, PT1800S)
+    # ISO-8601 duration (e.g. PT1H12M30S, PT49M20S, PT1800S)
     m_iso = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", text, re.IGNORECASE)
     if m_iso and any(m_iso.groups()):
         h = int(m_iso.group(1) or 0)
@@ -307,6 +318,28 @@ def parse_duration_minutes(raw: Any) -> int | None:
         s = int(m_iso.group(3) or 0)
         total_secs = h * 3600 + m * 60 + s
         total = total_secs // 60 + (1 if total_secs % 60 >= 30 else 0)
+        return total if 1 <= total <= 600 else None
+
+    # "1 hr, 15 min, 20 sec" / "49 min, 20 sec" / "49m 35s"
+    m_text = re.search(
+        r"\b(?:(\d{1,2})\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
+        r"(\d{1,3})\s*(?:minutes?|mins?|min|m)\.?"
+        r"(?:\s*,?\s*(\d{1,2})\s*(?:seconds?|secs?|sec|s)\.?)?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_text:
+        h = int(m_text.group(1) or 0)
+        m = int(m_text.group(2) or 0)
+        s = int(m_text.group(3) or 0)
+        total_secs = h * 3600 + m * 60 + s
+        total = total_secs // 60 + (1 if total_secs % 60 >= 30 else 0)
+        return total if 1 <= total <= 600 else None
+
+    # Hours only (e.g. "2 hours")
+    m_h_only = re.search(r"\b(\d{1,2})\s*(?:hours?|hrs?|hr|h)\.?$", text, re.IGNORECASE)
+    if m_h_only:
+        total = int(m_h_only.group(1)) * 60
         return total if 1 <= total <= 600 else None
 
     # HH:MM:SS or MM:SS
@@ -323,27 +356,38 @@ def parse_duration_minutes(raw: Any) -> int | None:
                 total = m + (1 if s >= 30 else 0)
                 return total if 1 <= total <= 600 else None
 
-    # "1h 15m" or "1 hr. 15 min."
-    m_hm = re.search(
-        r"\b(\d{1,2})\s*(?:h|hr|hrs|hour|hours)\.?\s*(?:(\d{1,2})\s*(?:m|min|mins|minutes)\.?)?\b",
-        text,
-        re.IGNORECASE,
-    )
-    if m_hm:
-        total = int(m_hm.group(1)) * 60 + int(m_hm.group(2) or 0)
-        return total if 1 <= total <= 600 else None
-
-    # "34 min" / "34 minutes"
-    m_min = re.search(r"\b(\d{1,3})\s*(?:m|min|mins|minute|minutes)\.?\b", text, re.IGNORECASE)
-    if m_min:
-        total = int(m_min.group(1))
-        return total if 1 <= total <= 600 else None
-
-    # Raw seconds (e.g. meta video:duration="2140")
+    # Raw seconds (e.g. meta video:duration="2960")
     if re.fullmatch(r"\d{2,5}", text):
         secs = int(text)
         total = secs // 60 + (1 if secs % 60 >= 30 else 0)
         return total if 1 <= total <= 600 else None
+
+    return None
+
+
+def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
+    # 1. Direct text node "Duration: " followed by <b>49 min, 20 sec</b>
+    for node in soup.find_all(string=re.compile(r"^\s*(?:duration|length|run\s*time)\s*:", re.IGNORECASE)):
+        nxt = node.next_sibling
+        if nxt is not None:
+            raw = clean_text(nxt.get_text(" ", strip=True) if getattr(nxt, "name", None) else str(nxt))
+            raw = re.split(r"\bmovie\s+segment\s*:|\|", raw, maxsplit=1, flags=re.IGNORECASE)[0]
+            dur = parse_duration_minutes(raw)
+            if dur:
+                return dur
+
+    # 2. Full <p> / <li> / <td> / <dd> block, truncated before "Movie Segment:" or "|"
+    for el in soup.find_all(["p", "li", "td", "dd"]):
+        txt = clean_text(el.get_text(" ", strip=True))
+        if not txt or len(txt) > 300:
+            continue
+        if not re.match(r"^(?:duration|length|run\s*time)\s*:", txt, re.IGNORECASE):
+            continue
+        head = re.split(r"\bmovie\s+segment\s*:|\|", txt, maxsplit=1, flags=re.IGNORECASE)[0]
+        head = re.sub(r"^(?:duration|length|run\s*time)\s*:\s*", "", head, flags=re.IGNORECASE)
+        dur = parse_duration_minutes(head)
+        if dur:
+            return dur
 
     return None
 
@@ -909,10 +953,19 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
             if dur:
                 found[field] = dur
             return
-        first_link_txt = clean_text(links[0].get_text(" ", strip=True)) if links else ""
-        val = first_link_txt or clean_text(raw_text)
-        val = re.sub(rf"^{re.escape(label_raw)}\s*", "", val, flags=re.IGNORECASE).strip(" :|-•")
-        if val and val.lower() not in EMPTY_FIELD_VALUES and len(val) <= 80:
+       val = ""
+        for a in links:
+            cand = clean_text(a.get_text(" ", strip=True))
+            if is_clean_org_value(cand):
+                val = cand
+                break
+        if not val:
+            raw_cand = re.sub(
+                rf"^{re.escape(label_raw)}\s*", "", clean_text(raw_text), flags=re.IGNORECASE
+            ).strip(" :|-•")
+            if is_clean_org_value(raw_cand):
+                val = raw_cand
+        if val:
             found[field] = val
 
     for tr in soup.find_all("tr"):
@@ -989,7 +1042,7 @@ def fetch_scene_detail(
 
     title = ""
     release_date = candidate.get("release_date") or labeled.get("release_date")
-    duration_min = labeled.get("duration_min")
+    duration_min = extract_duration_from_dom(soup) or labeled.get("duration_min")
     ld_images: list[str] = []
     cast_names: list[str] = list(candidate.get("fallback_cast") or [])
     studio = labeled.get("studio") or candidate.get("fallback_studio")
@@ -1054,16 +1107,20 @@ def fetch_scene_detail(
             or parse_duration_minutes(meta_content("itemprop", "duration"))
         )
 
-    if not duration_min:
-        body_text = clean_text(soup.get_text(" ", strip=True))
-        m_dur = re.search(
-            r"\b(?:length|duration|run\s*time)\s*:\s*"
-            r"(\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}\s*(?:h|hr|hrs|hour|hours)\.?\s*(?:\d{1,2}\s*(?:m|min|mins|minutes)\.?)?|\d{1,3}\s*(?:m|min|mins|minute|minutes)\.?)",
-            body_text,
-            re.IGNORECASE,
-        )
-        if m_dur:
-            duration_min = parse_duration_minutes(m_dur.group(1))
+   if not duration_min:
+    body_text = clean_text(soup.get_text(" ", strip=True))
+    m_dur = re.search(
+        r"\b(?:length|duration|run\s*time)\s*:\s*"
+        r"(\d{1,2}:\d{2}(?::\d{2})?"
+        r"|(?:(?:\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
+        r"(?:\d{1,3}\s*(?:minutes?|mins?|min|m)\.?\s*,?\s*)"
+        r"(?:\d{1,2}\s*(?:seconds?|secs?|sec|s)\.?)?)"
+        r"|\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?)",
+        body_text,
+        re.IGNORECASE,
+    )
+    if m_dur:
+        duration_min = parse_duration_minutes(m_dur.group(1))
 
     page_imgs: list[str] = list(ld_images)
     og_img = meta_content("property", "og:image")
@@ -1111,13 +1168,12 @@ def fetch_scene_detail(
             studio = txt
         elif not site and is_single_segment_path(href, "sites"):
             site = txt
-        elif not webserie and (
-            is_single_segment_path(href, "webseries")
-            or is_single_segment_path(href, "webserie")
-            or is_single_segment_path(href, "series")
-        ):
-            if not re.match(r"^\d+\s+movies?$", txt, re.I):
-                webserie = txt
+       elif not webserie and (
+         is_single_segment_path(href, "webseries")
+         or is_single_segment_path(href, "webserie")
+     ):
+         if is_clean_org_value(txt):
+             webserie = txt
         elif not network and is_single_segment_path(href, "networks"):
             network = txt
 
