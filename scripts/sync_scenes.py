@@ -90,17 +90,6 @@ BAD_ORG_VALUE_RE = re.compile(
     r"^\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?|photos?|pics?)$",
     re.IGNORECASE,
 )
-
-
-def is_clean_org_value(val: str) -> bool:
-    cleaned = clean_text(val)
-    if not cleaned or len(cleaned) > 80:
-        return False
-    if cleaned.lower() in EMPTY_FIELD_VALUES:
-        return False
-    if BAD_ORG_VALUE_RE.match(cleaned):
-        return False
-    return True
 BOT_MARKERS = (
     "just a moment",
     "cf-browser-verification",
@@ -131,8 +120,10 @@ LABEL_FIELD_MAP = {
     "production": "studio",
     "site": "site",
     "website": "site",
-    "serie": "webserie",
-    "series": "webserie",
+    "webserie": "webserie",
+    "webseries": "webserie",
+    "web serie": "webserie",
+    "web series": "webserie",
     "network": "network",
     "media group": "media_group",
     "group": "media_group",
@@ -284,6 +275,17 @@ def clean_title(raw: str) -> str:
     title = clean_text(raw)
     title = re.sub(r"\s*[-|–—]\s*data18(?:\.com)?\s*$", "", title, flags=re.IGNORECASE)
     return title.strip()
+
+
+def is_clean_org_value(val: str) -> bool:
+    cleaned = clean_text(val)
+    if not cleaned or len(cleaned) > 80:
+        return False
+    if cleaned.lower() in EMPTY_FIELD_VALUES:
+        return False
+    if BAD_ORG_VALUE_RE.match(cleaned):
+        return False
+    return True
 
 
 def parse_date(raw: Any) -> str | None:
@@ -736,11 +738,11 @@ def parse_card_cast_studio(card: Any, card_text: str) -> tuple[list[str], str | 
         txt = clean_text(a.get_text(" ", strip=True))
         if is_performer_profile_href(href) and is_clean_cast_name(txt):
             cast.append(txt)
-        elif not studio and is_single_segment_path(href, "studios") and txt:
+        elif not studio and is_single_segment_path(href, "studios") and is_clean_org_value(txt):
             studio = txt
-        elif not site and is_single_segment_path(href, "sites") and txt:
+        elif not site and is_single_segment_path(href, "sites") and is_clean_org_value(txt):
             site = txt
-        elif not network and is_single_segment_path(href, "networks") and txt:
+        elif not network and is_single_segment_path(href, "networks") and is_clean_org_value(txt):
             network = txt
 
     return dedupe_strings(cast), studio, site, network
@@ -953,7 +955,7 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
             if dur:
                 found[field] = dur
             return
-       val = ""
+        val = ""
         for a in links:
             cand = clean_text(a.get_text(" ", strip=True))
             if is_clean_org_value(cand):
@@ -1107,20 +1109,20 @@ def fetch_scene_detail(
             or parse_duration_minutes(meta_content("itemprop", "duration"))
         )
 
-   if not duration_min:
-    body_text = clean_text(soup.get_text(" ", strip=True))
-    m_dur = re.search(
-        r"\b(?:length|duration|run\s*time)\s*:\s*"
-        r"(\d{1,2}:\d{2}(?::\d{2})?"
-        r"|(?:(?:\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
-        r"(?:\d{1,3}\s*(?:minutes?|mins?|min|m)\.?\s*,?\s*)"
-        r"(?:\d{1,2}\s*(?:seconds?|secs?|sec|s)\.?)?)"
-        r"|\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?)",
-        body_text,
-        re.IGNORECASE,
-    )
-    if m_dur:
-        duration_min = parse_duration_minutes(m_dur.group(1))
+    if not duration_min:
+        body_text = clean_text(soup.get_text(" ", strip=True))
+        m_dur = re.search(
+            r"\b(?:length|duration|run\s*time)\s*:\s*"
+            r"(\d{1,2}:\d{2}(?::\d{2})?"
+            r"|(?:(?:\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
+            r"(?:\d{1,3}\s*(?:minutes?|mins?|min|m)\.?\s*,?\s*)"
+            r"(?:\d{1,2}\s*(?:seconds?|secs?|sec|s)\.?)?)"
+            r"|\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?)",
+            body_text,
+            re.IGNORECASE,
+        )
+        if m_dur:
+            duration_min = parse_duration_minutes(m_dur.group(1))
 
     page_imgs: list[str] = list(ld_images)
     og_img = meta_content("property", "og:image")
@@ -1164,17 +1166,17 @@ def fetch_scene_detail(
             continue
         if is_performer_profile_href(href) and is_clean_cast_name(txt):
             cast_names.append(txt)
-        elif not studio and is_single_segment_path(href, "studios"):
+        elif not studio and is_single_segment_path(href, "studios") and is_clean_org_value(txt):
             studio = txt
-        elif not site and is_single_segment_path(href, "sites"):
+        elif not site and is_single_segment_path(href, "sites") and is_clean_org_value(txt):
             site = txt
-       elif not webserie and (
-         is_single_segment_path(href, "webseries")
-         or is_single_segment_path(href, "webserie")
-     ):
-         if is_clean_org_value(txt):
-             webserie = txt
-        elif not network and is_single_segment_path(href, "networks"):
+        elif not webserie and (
+            is_single_segment_path(href, "webseries")
+            or is_single_segment_path(href, "webserie")
+        ):
+            if is_clean_org_value(txt):
+                webserie = txt
+        elif not network and is_single_segment_path(href, "networks") and is_clean_org_value(txt):
             network = txt
 
         if include_samples and any(
