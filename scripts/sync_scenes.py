@@ -39,6 +39,7 @@ INSPECT_SCENE_URL = os.environ.get("INSPECT_SCENE_URL", "").strip()
 VERIFY_IMB = os.environ.get("VERIFY_IMB", "false").strip().lower() in {"1", "true", "yes"}
 MAX_IMB_CHECKS = max(1, int(os.environ.get("MAX_IMB_CHECKS", "4")))
 SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "400")))
+MIN_META_DURATION_MIN = max(1, int(os.environ.get("MIN_META_DURATION_MIN", "5")))
 
 REQUEST_TIMEOUT = (10, 25)  # (connect_timeout, read_timeout)
 IMG_VERIFY_TIMEOUT = (8, 12)
@@ -85,9 +86,11 @@ ON CONFLICT (scene_id) DO UPDATE SET
 
 BAD_SUBPATH_WORDS = ("/gallery", "/images", "/reviews", "/comments", "/forum", "/cast", "/edit")
 BAD_IMG_WORDS = ("logo", "favicon", "avatar", "placeholder", "banner", "sprite", "1x1", "icon-", "close_")
+SKIP_TEXT_PARENTS = {"script", "style", "noscript", "title", "head"}
 EMPTY_FIELD_VALUES = {"n/a", "none", "unknown", "-", "--"}
 BAD_ORG_VALUE_RE = re.compile(
-    r"^\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?|photos?|pics?)$",
+    r"^\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?|photos?|pics?)"
+    r"(?:\s*(?:&|and|,)\s*\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?|photos?|pics?))*$",
     re.IGNORECASE,
 )
 BOT_MARKERS = (
@@ -140,6 +143,35 @@ LABEL_FIELD_MAP = {
     "models": "cast_names",
     "pornstars": "cast_names",
 }
+
+INLINE_LABEL_KEYS_RX = "|".join(
+    sorted((re.escape(k) for k in LABEL_FIELD_MAP if k != "date"), key=len, reverse=True)
+)
+INLINE_LABEL_NODE_RE = re.compile(
+    rf"(?:^|[|•·\s\u00a0])({INLINE_LABEL_KEYS_RX})\s*:\s*",
+    re.IGNORECASE,
+)
+STOP_LABEL_IN_TEXT_RE = re.compile(
+    r"\||\b(?:web\s*series?|serie|series|movie|studio|site|network|media\s*group|group|duration|length|run\s*time|release\s*date|cast)\s*:",
+    re.IGNORECASE,
+)
+DURATION_INLINE_RE = re.compile(
+    r"(?:^|[|•·\s\u00a0])(?:duration|length|run\s*time)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+DURATION_CUT_RE = re.compile(
+    r"\bmovie\s+segment\s*:|\bmembership\s+site\b|[|*•]",
+    re.IGNORECASE,
+)
+DURATION_BODY_RE = re.compile(
+    r"\b(?:length|duration|run\s*time)\s*:\s*"
+    r"(\d{1,2}:\d{2}(?::\d{2})?"
+    r"|(?:(?:\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
+    r"(?:\d{1,3}\s*(?:minutes?|mins?|min|m)\.?\s*,?\s*)"
+    r"(?:\d{1,2}\s*(?:seconds?|secs?|sec|s)\.?)?)"
+    r"|\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?)",
+    re.IGNORECASE,
+)
 
 PRIMARY_SYNOPSIS_LABELS = {
     "story", "storyline", "scene description", "scene story",
@@ -277,8 +309,20 @@ def clean_title(raw: str) -> str:
     return title.strip()
 
 
-def is_clean_org_value(val: str) -> bool:
+def clean_org_value(val: str) -> str:
     cleaned = clean_text(val)
+    cleaned = re.sub(r"\s*\[Nav\]\s*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\s*[-–—]\s*\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?).*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip(" :|-•·")
+
+
+def is_clean_org_value(val: str) -> bool:
+    cleaned = clean_org_value(val)
     if not cleaned or len(cleaned) > 80:
         return False
     if cleaned.lower() in EMPTY_FIELD_VALUES:
@@ -367,29 +411,52 @@ def parse_duration_minutes(raw: Any) -> int | None:
     return None
 
 
+def _clean_duration_head(raw: str) -> str:
+    return DURATION_CUT_RE.split(clean_text(raw), maxsplit=1)[0].strip()
+
+
 def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
-    # 1. Direct text node "Duration: " followed by <b>49 min, 20 sec</b>
-    for node in soup.find_all(string=re.compile(r"^\s*(?:duration|length|run\s*time)\s*:", re.IGNORECASE)):
-        nxt = node.next_sibling
-        if nxt is not None:
-            raw = clean_text(nxt.get_text(" ", strip=True) if getattr(nxt, "name", None) else str(nxt))
-            raw = re.split(r"\bmovie\s+segment\s*:|\|", raw, maxsplit=1, flags=re.IGNORECASE)[0]
-            dur = parse_duration_minutes(raw)
+    # 1. Text node containing "Duration:" anywhere (handles "Duration: <b>49 min, 20 sec</b>"
+    #    AND inline "Release date: ... | Duration: <b>31:39</b> *" or "| Duration: 31:39 *")
+    for node in soup.find_all(string=DURATION_INLINE_RE):
+        if node.parent and node.parent.name in SKIP_TEXT_PARENTS:
+            continue
+        m = DURATION_INLINE_RE.search(str(node))
+        if not m:
+            continue
+        after_same = _clean_duration_head(m.group(1))
+        if after_same:
+            dur = parse_duration_minutes(after_same)
+            if dur:
+                return dur
+        parts: list[str] = []
+        for sib in node.next_siblings:
+            name = getattr(sib, "name", None)
+            if name in {"br", "p", "div", "hr", "tr", "li", "h1", "h2", "h3", "h4"}:
+                break
+            raw = clean_text(sib.get_text(" ", strip=True) if name else str(sib))
+            if not raw:
+                continue
+            head = _clean_duration_head(raw)
+            if head:
+                parts.append(head)
+            if DURATION_CUT_RE.search(raw):
+                break
+        if parts:
+            dur = parse_duration_minutes(" ".join(parts))
             if dur:
                 return dur
 
-    # 2. Full <p> / <li> / <td> / <dd> block, truncated before "Movie Segment:" or "|"
+    # 2. Full <p> / <li> / <td> / <dd> block, matching "Duration:" anywhere inside
     for el in soup.find_all(["p", "li", "td", "dd"]):
         txt = clean_text(el.get_text(" ", strip=True))
-        if not txt or len(txt) > 300:
+        if not txt or len(txt) > 400:
             continue
-        if not re.match(r"^(?:duration|length|run\s*time)\s*:", txt, re.IGNORECASE):
-            continue
-        head = re.split(r"\bmovie\s+segment\s*:|\|", txt, maxsplit=1, flags=re.IGNORECASE)[0]
-        head = re.sub(r"^(?:duration|length|run\s*time)\s*:\s*", "", head, flags=re.IGNORECASE)
-        dur = parse_duration_minutes(head)
-        if dur:
-            return dur
+        m = DURATION_BODY_RE.search(txt)
+        if m:
+            dur = parse_duration_minutes(m.group(1))
+            if dur:
+                return dur
 
     return None
 
@@ -739,11 +806,11 @@ def parse_card_cast_studio(card: Any, card_text: str) -> tuple[list[str], str | 
         if is_performer_profile_href(href) and is_clean_cast_name(txt):
             cast.append(txt)
         elif not studio and is_single_segment_path(href, "studios") and is_clean_org_value(txt):
-            studio = txt
+            studio = clean_org_value(txt)
         elif not site and is_single_segment_path(href, "sites") and is_clean_org_value(txt):
-            site = txt
+            site = clean_org_value(txt)
         elif not network and is_single_segment_path(href, "networks") and is_clean_org_value(txt):
-            network = txt
+            network = clean_org_value(txt)
 
     return dedupe_strings(cast), studio, site, network
 
@@ -928,7 +995,7 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
     found: dict[str, Any] = {}
 
     def record_values(label_raw: str, links: list[Any], raw_text: str) -> None:
-        label = clean_text(label_raw).rstrip(":").lower()
+        label = clean_text(label_raw).lstrip("|•·-–— ").rstrip(":").strip().lower()
         field = LABEL_FIELD_MAP.get(label)
         if not field:
             return
@@ -951,24 +1018,59 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
                 found[field] = d
             return
         if field == "duration_min":
-            dur = parse_duration_minutes(raw_text)
+            dur = parse_duration_minutes(_clean_duration_head(raw_text))
             if dur:
                 found[field] = dur
             return
         val = ""
         for a in links:
-            cand = clean_text(a.get_text(" ", strip=True))
+            cand = clean_org_value(a.get_text(" ", strip=True))
             if is_clean_org_value(cand):
                 val = cand
                 break
         if not val:
             raw_cand = re.sub(
                 rf"^{re.escape(label_raw)}\s*", "", clean_text(raw_text), flags=re.IGNORECASE
-            ).strip(" :|-•")
+            )
+            raw_cand = STOP_LABEL_IN_TEXT_RE.split(raw_cand, maxsplit=1)[0]
+            raw_cand = clean_org_value(raw_cand)
             if is_clean_org_value(raw_cand):
                 val = raw_cand
         if val:
             found[field] = val
+
+    def collect_siblings(start_node: Any, stop_on_pipe: bool = True) -> tuple[list[Any], list[str]]:
+        sib_links: list[Any] = []
+        sib_texts: list[str] = []
+        for sib in start_node.next_siblings:
+            name = getattr(sib, "name", None)
+            if name in {"br", "p", "div", "hr", "tr", "li", "h1", "h2", "h3", "h4"}:
+                break
+            if name in {"b", "strong", "span"}:
+                sib_lbl = clean_text(sib.get_text(" ", strip=True)).lstrip("|•· ").strip()
+                if (
+                    (sib_lbl.endswith(":") and len(sib_lbl) <= 30)
+                    or (name in {"b", "strong"} and sib_lbl.rstrip(":").lower() in LABEL_FIELD_MAP)
+                ):
+                    break
+            if name is None:
+                raw_txt = str(sib)
+                if stop_on_pipe and STOP_LABEL_IN_TEXT_RE.search(raw_txt):
+                    head = STOP_LABEL_IN_TEXT_RE.split(raw_txt, maxsplit=1)[0]
+                    if clean_text(head):
+                        sib_texts.append(clean_text(head))
+                    break
+                if clean_text(raw_txt):
+                    sib_texts.append(clean_text(raw_txt))
+                continue
+            if name == "a" and sib.get("href"):
+                sib_links.append(sib)
+            else:
+                sib_links.extend(sib.find_all("a", href=True))
+            txt = clean_text(sib.get_text(" ", strip=True))
+            if txt:
+                sib_texts.append(txt)
+        return sib_links, sib_texts
 
     for tr in soup.find_all("tr"):
         cells = tr.find_all(["th", "td"])
@@ -990,33 +1092,34 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
 
     for tag in soup.find_all(["b", "strong", "span"]):
         lbl = clean_text(tag.get_text(" ", strip=True))
-        if not lbl or len(lbl) > 30:
+        if not lbl or len(lbl) > 35:
             continue
+        lbl_norm = lbl.lstrip("|•·-–— ").rstrip(":").strip().lower()
         if tag.name == "span" and not lbl.endswith(":"):
             continue
-        if lbl.rstrip(":").lower() not in LABEL_FIELD_MAP:
+        if lbl_norm not in LABEL_FIELD_MAP:
             continue
-        sib_links: list[Any] = []
-        sib_texts: list[str] = []
-        for sib in tag.next_siblings:
-            name = getattr(sib, "name", None)
-            if name in {"br", "p", "div", "hr", "tr", "li", "h1", "h2", "h3", "h4"}:
-                break
-            if name in {"b", "strong", "span"}:
-                sib_lbl = clean_text(sib.get_text(" ", strip=True))
-                if (
-                    (sib_lbl.endswith(":") and len(sib_lbl) <= 30)
-                    or (name in {"b", "strong"} and sib_lbl.rstrip(":").lower() in LABEL_FIELD_MAP)
-                ):
-                    break
-            if name == "a" and sib.get("href"):
-                sib_links.append(sib)
-            elif name:
-                sib_links.extend(sib.find_all("a", href=True))
-            txt = clean_text(sib.get_text(" ", strip=True) if name else str(sib))
-            if txt:
-                sib_texts.append(txt)
+        sib_links, sib_texts = collect_siblings(tag, stop_on_pipe=True)
         record_values(lbl, sib_links, " ".join(sib_texts))
+
+    # Plain-text inline labels (Data18 renders "| Webserie: <a>Daughter Swap</a>",
+    # "| Webserie: <a>Mommy's Boy</a>", "| Duration: <b>31:39</b>" directly in text nodes)
+    for node in soup.find_all(string=INLINE_LABEL_NODE_RE):
+        if node.parent and node.parent.name in SKIP_TEXT_PARENTS:
+            continue
+        node_str = str(node)
+        matches = list(INLINE_LABEL_NODE_RE.finditer(node_str))
+        if not matches:
+            continue
+        for i, m in enumerate(matches):
+            lbl_key = m.group(1).strip()
+            seg_end = matches[i + 1].start() if i + 1 < len(matches) else len(node_str)
+            tail = re.sub(r"\s*[|•·]\s*$", "", node_str[m.end():seg_end]).strip()
+            if tail:
+                record_values(lbl_key, [], tail)
+            elif i == len(matches) - 1:
+                sib_links, sib_texts = collect_siblings(node, stop_on_pipe=True)
+                record_values(lbl_key, sib_links, " ".join(sib_texts))
 
     return found
 
@@ -1045,6 +1148,7 @@ def fetch_scene_detail(
     title = ""
     release_date = candidate.get("release_date") or labeled.get("release_date")
     duration_min = extract_duration_from_dom(soup) or labeled.get("duration_min")
+    duration_source = "dom" if duration_min else None
     ld_images: list[str] = []
     cast_names: list[str] = list(candidate.get("fallback_cast") or [])
     studio = labeled.get("studio") or candidate.get("fallback_studio")
@@ -1064,7 +1168,10 @@ def fetch_scene_detail(
         if not release_date and obj.get("datePublished"):
             release_date = parse_date(obj["datePublished"])
         if not duration_min and obj.get("duration"):
-            duration_min = parse_duration_minutes(obj["duration"])
+            ld_dur = parse_duration_minutes(obj["duration"])
+            if ld_dur and ld_dur >= MIN_META_DURATION_MIN:
+                duration_min = ld_dur
+                duration_source = "json-ld"
         for img_key in ("image", "thumbnailUrl"):
             val = obj.get(img_key)
             if isinstance(val, str):
@@ -1103,26 +1210,25 @@ def fetch_scene_detail(
             or parse_date(meta_content("itemprop", "datePublished"))
         )
 
+    # Check full page text before meta tags so visible Duration wins over trailer meta
     if not duration_min:
-        duration_min = (
+        body_text = clean_text(soup.get_text(" ", strip=True))
+        m_dur = DURATION_BODY_RE.search(body_text)
+        if m_dur:
+            body_dur = parse_duration_minutes(m_dur.group(1))
+            if body_dur:
+                duration_min = body_dur
+                duration_source = "body-text"
+
+    if not duration_min:
+        meta_dur = (
             parse_duration_minutes(meta_content("property", "video:duration"))
             or parse_duration_minutes(meta_content("itemprop", "duration"))
         )
-
-    if not duration_min:
-        body_text = clean_text(soup.get_text(" ", strip=True))
-        m_dur = re.search(
-            r"\b(?:length|duration|run\s*time)\s*:\s*"
-            r"(\d{1,2}:\d{2}(?::\d{2})?"
-            r"|(?:(?:\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
-            r"(?:\d{1,3}\s*(?:minutes?|mins?|min|m)\.?\s*,?\s*)"
-            r"(?:\d{1,2}\s*(?:seconds?|secs?|sec|s)\.?)?)"
-            r"|\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?)",
-            body_text,
-            re.IGNORECASE,
-        )
-        if m_dur:
-            duration_min = parse_duration_minutes(m_dur.group(1))
+        # Skip 1–4 min trailer/preview durations in meta tags
+        if meta_dur and meta_dur >= MIN_META_DURATION_MIN:
+            duration_min = meta_dur
+            duration_source = "meta"
 
     page_imgs: list[str] = list(ld_images)
     og_img = meta_content("property", "og:image")
@@ -1167,17 +1273,17 @@ def fetch_scene_detail(
         if is_performer_profile_href(href) and is_clean_cast_name(txt):
             cast_names.append(txt)
         elif not studio and is_single_segment_path(href, "studios") and is_clean_org_value(txt):
-            studio = txt
+            studio = clean_org_value(txt)
         elif not site and is_single_segment_path(href, "sites") and is_clean_org_value(txt):
-            site = txt
+            site = clean_org_value(txt)
         elif not webserie and (
             is_single_segment_path(href, "webseries")
             or is_single_segment_path(href, "webserie")
         ):
             if is_clean_org_value(txt):
-                webserie = txt
+                webserie = clean_org_value(txt)
         elif not network and is_single_segment_path(href, "networks") and is_clean_org_value(txt):
-            network = txt
+            network = clean_org_value(txt)
 
         if include_samples and any(
             k in href_low
@@ -1208,6 +1314,7 @@ def fetch_scene_detail(
         "http_status": status,
         "page_title": clean_text(soup.title.get_text(" ", strip=True) if soup.title else ""),
         "duration_min": duration_min,
+        "duration_source": duration_source,
         "scene_media_imgs": [u for u in dedupe_strings(page_imgs) if is_scene_media_url(u)][:6],
         "imb_imgs": img_debug["imb_imgs"],
         "imb_matched": img_debug["imb_matched"],
@@ -1356,7 +1463,8 @@ def main() -> int:
         print(
             f"[start] max_list_id={max_list_id} known_ids={len(known_ids)} "
             f"max_pages={MAX_PAGES} max_scenes={MAX_SCENES_PER_RUN} "
-            f"verify_imb={VERIFY_IMB} synopsis_max={SYNOPSIS_MAX_LEN} dry_run={DRY_RUN}"
+            f"verify_imb={VERIFY_IMB} synopsis_max={SYNOPSIS_MAX_LEN} "
+            f"min_meta_dur={MIN_META_DURATION_MIN} dry_run={DRY_RUN}"
         )
 
         new_candidates: list[dict[str, Any]] = []
