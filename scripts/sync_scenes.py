@@ -37,7 +37,7 @@ DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "y
 INSPECT_ONLY = os.environ.get("INSPECT_ONLY", "false").strip().lower() in {"1", "true", "yes"}
 VERIFY_IMB = os.environ.get("VERIFY_IMB", "false").strip().lower() in {"1", "true", "yes"}
 MAX_IMB_CHECKS = max(1, int(os.environ.get("MAX_IMB_CHECKS", "4")))
-SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "1200")))
+SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "400")))
 
 REQUEST_TIMEOUT = (10, 25)  # (connect_timeout, read_timeout)
 IMG_VERIFY_TIMEOUT = (8, 12)
@@ -47,6 +47,7 @@ SCENE_COLUMNS = (
     "list_id",
     "title",
     "release_date",
+    "duration_min",
     "poster_url",
     "hd_poster_url",
     "cast_names",
@@ -67,6 +68,7 @@ ON CONFLICT (scene_id) DO UPDATE SET
     list_id       = EXCLUDED.list_id,
     title         = EXCLUDED.title,
     release_date  = COALESCE(EXCLUDED.release_date, public.scenes.release_date),
+    duration_min  = COALESCE(EXCLUDED.duration_min, public.scenes.duration_min),
     poster_url    = COALESCE(EXCLUDED.poster_url, public.scenes.poster_url),
     hd_poster_url = COALESCE(EXCLUDED.hd_poster_url, public.scenes.hd_poster_url),
     cast_names    = EXCLUDED.cast_names,
@@ -82,6 +84,7 @@ ON CONFLICT (scene_id) DO UPDATE SET
 
 BAD_SUBPATH_WORDS = ("/gallery", "/images", "/reviews", "/comments", "/forum", "/cast", "/edit")
 BAD_IMG_WORDS = ("logo", "favicon", "avatar", "placeholder", "banner", "sprite", "1x1", "icon-", "close_")
+EMPTY_FIELD_VALUES = {"n/a", "none", "unknown", "-", "--"}
 BOT_MARKERS = (
     "just a moment",
     "cf-browser-verification",
@@ -122,6 +125,10 @@ LABEL_FIELD_MAP = {
     "release date": "release_date",
     "released": "release_date",
     "date": "release_date",
+    "length": "duration_min",
+    "duration": "duration_min",
+    "runtime": "duration_min",
+    "run time": "duration_min",
     "cast": "cast_names",
     "starring": "cast_names",
     "performers": "cast_names",
@@ -129,9 +136,19 @@ LABEL_FIELD_MAP = {
     "pornstars": "cast_names",
 }
 
-PRIMARY_SYNOPSIS_LABELS = {"story", "storyline", "scene description", "scene story", "synopsis", "description", "plot"}
+PRIMARY_SYNOPSIS_LABELS = {
+    "story", "storyline", "scene description", "scene story",
+    "synopsis", "description", "plot",
+}
 FALLBACK_SYNOPSIS_LABELS = {"movie description", "movie synopsis"}
 SYNOPSIS_LABELS = PRIMARY_SYNOPSIS_LABELS | FALLBACK_SYNOPSIS_LABELS
+
+SEO_BOILERPLATE_PATTERNS = (
+    r"\bhd videos?\s+stream\b",
+    r"\bfree trailer,\s*video preview\b",
+    r"\bvideo preview and \d+\s+photos?\b",
+    r"^hardcore scene by studio\b",
+)
 
 
 def make_scraper_session() -> requests.Session:
@@ -271,6 +288,60 @@ def parse_date(raw: Any) -> str | None:
             return datetime.strptime(candidate, fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
+    return None
+
+
+def parse_duration_minutes(raw: Any) -> int | None:
+    text = clean_text(raw)
+    if not text:
+        return None
+
+    # ISO-8601 duration (e.g. PT1H12M30S, PT34M, PT1800S)
+    m_iso = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", text, re.IGNORECASE)
+    if m_iso and any(m_iso.groups()):
+        h = int(m_iso.group(1) or 0)
+        m = int(m_iso.group(2) or 0)
+        s = int(m_iso.group(3) or 0)
+        total_secs = h * 3600 + m * 60 + s
+        total = total_secs // 60 + (1 if total_secs % 60 >= 30 else 0)
+        return total if 1 <= total <= 600 else None
+
+    # HH:MM:SS or MM:SS
+    m_hms = re.search(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", text)
+    if m_hms:
+        if m_hms.group(3) is not None:
+            h, m, s = int(m_hms.group(1)), int(m_hms.group(2)), int(m_hms.group(3))
+            if m < 60 and s < 60:
+                total = h * 60 + m + (1 if s >= 30 else 0)
+                return total if 1 <= total <= 600 else None
+        else:
+            m, s = int(m_hms.group(1)), int(m_hms.group(2))
+            if s < 60:
+                total = m + (1 if s >= 30 else 0)
+                return total if 1 <= total <= 600 else None
+
+    # "1h 15m" or "1 hr. 15 min."
+    m_hm = re.search(
+        r"\b(\d{1,2})\s*(?:h|hr|hrs|hour|hours)\.?\s*(?:(\d{1,2})\s*(?:m|min|mins|minutes)\.?)?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_hm:
+        total = int(m_hm.group(1)) * 60 + int(m_hm.group(2) or 0)
+        return total if 1 <= total <= 600 else None
+
+    # "34 min" / "34 minutes"
+    m_min = re.search(r"\b(\d{1,3})\s*(?:m|min|mins|minute|minutes)\.?\b", text, re.IGNORECASE)
+    if m_min:
+        total = int(m_min.group(1))
+        return total if 1 <= total <= 600 else None
+
+    # Raw seconds (e.g. meta video:duration="2140")
+    if re.fullmatch(r"\d{2,5}", text):
+        secs = int(text)
+        total = secs // 60 + (1 if secs % 60 >= 30 else 0)
+        return total if 1 <= total <= 600 else None
+
     return None
 
 
@@ -435,17 +506,11 @@ def pick_scene_posters(
         or (thumbs[0] if thumbs else None)
         or verified_imb
     )
-    hd_poster_url = (
-        verified_imb
-        or (cdn_fulls[0] if cdn_fulls else None)
-        or (thumbs[0] if thumbs else None)
-        or poster_url
-    )
-
     if not poster_url and fallback_poster and is_usable_image_url(fallback_poster):
         poster_url = fallback_poster
-    if not hd_poster_url:
-        hd_poster_url = poster_url
+
+    # Only store hd_poster_url when we have a distinct HD image (saves DB space)
+    hd_poster_url = verified_imb if (verified_imb and verified_imb != poster_url) else None
 
     img_debug = {
         "imb_imgs": imb_all[:6],
@@ -461,14 +526,6 @@ def truncate_synopsis(text: str, limit: int = SYNOPSIS_MAX_LEN) -> str:
         return text
     clipped = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
     return clipped or text[:limit]
-
-
-SEO_BOILERPLATE_PATTERNS = (
-    r"\bhd videos?\s+stream\b",
-    r"\bfree trailer,\s*video preview\b",
-    r"\bvideo preview and \d+\s+photos?\b",
-    r"^hardcore scene by studio\b",
-)
 
 
 def normalize_label(raw: str) -> str:
@@ -821,49 +878,87 @@ def extract_json_ld_objects(soup: BeautifulSoup) -> list[dict[str, Any]]:
 def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
     found: dict[str, Any] = {}
 
-    def record(label_raw: str, container: Any) -> None:
+    def record_values(label_raw: str, links: list[Any], raw_text: str) -> None:
         label = clean_text(label_raw).rstrip(":").lower()
         field = LABEL_FIELD_MAP.get(label)
-        if not field or not container:
+        if not field:
             return
         if field == "cast_names":
-            links = [
+            names = [
                 a.get_text(" ", strip=True)
-                for a in container.find_all("a")
+                for a in links
                 if is_performer_profile_href(a.get("href") or "")
             ]
-            if links:
-                found[field] = dedupe_strings([n for n in links if is_clean_cast_name(n)])
+            cleaned = [n for n in names if is_clean_cast_name(n)]
+            if cleaned:
+                existing = list(found.get(field) or [])
+                found[field] = dedupe_strings(existing + cleaned)
             return
         if field in found and found[field]:
             return
         if field == "release_date":
-            d = parse_date(container.get_text(" ", strip=True))
+            d = parse_date(raw_text)
             if d:
                 found[field] = d
             return
-        link = container.find("a")
-        val = clean_text(link.get_text(" ", strip=True) if link else container.get_text(" ", strip=True))
-        val = re.sub(rf"^{re.escape(label_raw)}\s*", "", val, flags=re.IGNORECASE).strip(" :|-")
-        if val:
+        if field == "duration_min":
+            dur = parse_duration_minutes(raw_text)
+            if dur:
+                found[field] = dur
+            return
+        first_link_txt = clean_text(links[0].get_text(" ", strip=True)) if links else ""
+        val = first_link_txt or clean_text(raw_text)
+        val = re.sub(rf"^{re.escape(label_raw)}\s*", "", val, flags=re.IGNORECASE).strip(" :|-•")
+        if val and val.lower() not in EMPTY_FIELD_VALUES and len(val) <= 80:
             found[field] = val
 
     for tr in soup.find_all("tr"):
         cells = tr.find_all(["th", "td"])
         if len(cells) >= 2:
-            record(cells[0].get_text(" ", strip=True), cells[1])
+            record_values(
+                cells[0].get_text(" ", strip=True),
+                cells[1].find_all("a", href=True),
+                cells[1].get_text(" ", strip=True),
+            )
 
     for dt in soup.find_all("dt"):
         dd = dt.find_next_sibling("dd")
         if dd:
-            record(dt.get_text(" ", strip=True), dd)
+            record_values(
+                dt.get_text(" ", strip=True),
+                dd.find_all("a", href=True),
+                dd.get_text(" ", strip=True),
+            )
 
-    for tag in soup.find_all(["b", "strong"]):
+    for tag in soup.find_all(["b", "strong", "span"]):
         lbl = clean_text(tag.get_text(" ", strip=True))
-        if lbl.endswith(":") and tag.parent:
-            parent_text = clean_text(tag.parent.get_text(" ", strip=True))
-            if len(parent_text) <= 500:
-                record(lbl, tag.parent)
+        if not lbl or len(lbl) > 30:
+            continue
+        if tag.name == "span" and not lbl.endswith(":"):
+            continue
+        if lbl.rstrip(":").lower() not in LABEL_FIELD_MAP:
+            continue
+        sib_links: list[Any] = []
+        sib_texts: list[str] = []
+        for sib in tag.next_siblings:
+            name = getattr(sib, "name", None)
+            if name in {"br", "p", "div", "hr", "tr", "li", "h1", "h2", "h3", "h4"}:
+                break
+            if name in {"b", "strong", "span"}:
+                sib_lbl = clean_text(sib.get_text(" ", strip=True))
+                if (
+                    (sib_lbl.endswith(":") and len(sib_lbl) <= 30)
+                    or (name in {"b", "strong"} and sib_lbl.rstrip(":").lower() in LABEL_FIELD_MAP)
+                ):
+                    break
+            if name == "a" and sib.get("href"):
+                sib_links.append(sib)
+            elif name:
+                sib_links.extend(sib.find_all("a", href=True))
+            txt = clean_text(sib.get_text(" ", strip=True) if name else str(sib))
+            if txt:
+                sib_texts.append(txt)
+        record_values(lbl, sib_links, " ".join(sib_texts))
 
     return found
 
@@ -891,6 +986,7 @@ def fetch_scene_detail(
 
     title = ""
     release_date = candidate.get("release_date") or labeled.get("release_date")
+    duration_min = labeled.get("duration_min")
     ld_images: list[str] = []
     cast_names: list[str] = list(candidate.get("fallback_cast") or [])
     studio = labeled.get("studio") or candidate.get("fallback_studio")
@@ -909,6 +1005,8 @@ def fetch_scene_detail(
             title = clean_title(obj["name"])
         if not release_date and obj.get("datePublished"):
             release_date = parse_date(obj["datePublished"])
+        if not duration_min and obj.get("duration"):
+            duration_min = parse_duration_minutes(obj["duration"])
         for img_key in ("image", "thumbnailUrl"):
             val = obj.get(img_key)
             if isinstance(val, str):
@@ -947,6 +1045,23 @@ def fetch_scene_detail(
             or parse_date(meta_content("itemprop", "datePublished"))
         )
 
+    if not duration_min:
+        duration_min = (
+            parse_duration_minutes(meta_content("property", "video:duration"))
+            or parse_duration_minutes(meta_content("itemprop", "duration"))
+        )
+
+    if not duration_min:
+        body_text = clean_text(soup.get_text(" ", strip=True))
+        m_dur = re.search(
+            r"\b(?:length|duration|run\s*time)\s*:\s*"
+            r"(\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}\s*(?:h|hr|hrs|hour|hours)\.?\s*(?:\d{1,2}\s*(?:m|min|mins|minutes)\.?)?|\d{1,3}\s*(?:m|min|mins|minute|minutes)\.?)",
+            body_text,
+            re.IGNORECASE,
+        )
+        if m_dur:
+            duration_min = parse_duration_minutes(m_dur.group(1))
+
     page_imgs: list[str] = list(ld_images)
     og_img = meta_content("property", "og:image")
     if og_img:
@@ -961,10 +1076,12 @@ def fetch_scene_detail(
         if v_poster:
             page_imgs.append(urljoin(final_url, v_poster))
     for imb_url in re.findall(
-        r"https?://imb\.dt18\.com/[^\s\"'<>\\;,)]+",
+        r"(?:https?:)?//imb\.dt18\.com/[^\s\"'<>\\;,)]+",
         html_text.replace(r"\/", "/"),
         flags=re.IGNORECASE,
     ):
+        if imb_url.startswith("//"):
+            imb_url = "https:" + imb_url
         page_imgs.append(imb_url)
 
     poster_url, hd_poster_url, img_debug = pick_scene_posters(
@@ -1013,6 +1130,7 @@ def fetch_scene_detail(
         "list_id": candidate.get("list_id"),
         "title": title or None,
         "release_date": release_date,
+        "duration_min": duration_min,
         "poster_url": poster_url,
         "hd_poster_url": hd_poster_url,
         "cast_names": cast_names,
@@ -1026,6 +1144,7 @@ def fetch_scene_detail(
     debug: dict[str, Any] = {
         "http_status": status,
         "page_title": clean_text(soup.title.get_text(" ", strip=True) if soup.title else ""),
+        "duration_min": duration_min,
         "scene_media_imgs": [u for u in dedupe_strings(page_imgs) if is_scene_media_url(u)][:6],
         "imb_imgs": img_debug["imb_imgs"],
         "imb_matched": img_debug["imb_matched"],
@@ -1035,6 +1154,7 @@ def fetch_scene_detail(
         "synopsis_preview": (synopsis or "")[:160],
     }
     if include_samples:
+        debug["labeled_metadata"] = labeled
         debug["sample_org_and_cast_links"] = org_samples
     return row, debug
 
@@ -1057,6 +1177,7 @@ def normalize_row(raw: dict[str, Any], now_iso: str) -> dict[str, Any]:
     row = {col: raw.get(col) for col in SCENE_COLUMNS}
     row["scene_id"] = str(raw["scene_id"]).strip()
     row["list_id"] = int(raw["list_id"]) if raw.get("list_id") is not None else None
+    row["duration_min"] = int(raw["duration_min"]) if raw.get("duration_min") is not None else None
     row["poster_url"] = strip_cdn_prefix(raw.get("poster_url"))
     row["hd_poster_url"] = strip_cdn_prefix(raw.get("hd_poster_url"))
     row["cast_names"] = [str(c).strip() for c in (raw.get("cast_names") or []) if c and str(c).strip()]
@@ -1163,7 +1284,7 @@ def main() -> int:
         print(
             f"[start] max_list_id={max_list_id} known_ids={len(known_ids)} "
             f"max_pages={MAX_PAGES} max_scenes={MAX_SCENES_PER_RUN} "
-            f"verify_imb={VERIFY_IMB} dry_run={DRY_RUN}"
+            f"verify_imb={VERIFY_IMB} synopsis_max={SYNOPSIS_MAX_LEN} dry_run={DRY_RUN}"
         )
 
         new_candidates: list[dict[str, Any]] = []
@@ -1231,9 +1352,10 @@ def main() -> int:
                 parsed_rows.append(row)
                 has_imb = "yes" if debug.get("verified_imb") else "no"
                 has_syn = "yes" if row.get("synopsis") else "no"
+                dur_lbl = f"{row['duration_min']}m" if row.get("duration_min") else "-"
                 print(
                     f"[detail {idx + 1}/{total_new}] {row['scene_id']} | list_id={row['list_id']} | "
-                    f"{row['release_date']} | imb={has_imb} syn={has_syn} | {row['title']}"
+                    f"{row['release_date']} | dur={dur_lbl} | imb={has_imb} syn={has_syn} | {row['title']}"
                 )
             except Exception as err:
                 print(f"[warn] Skipping {cand['data18_url']}: {err}")
