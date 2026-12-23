@@ -468,7 +468,7 @@ def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
             if dur:
                 candidates.append(dur)
 
-   full_scenes = [d for d in candidates if d >= MIN_META_DURATION_MIN]
+    full_scenes = [d for d in candidates if d >= MIN_META_DURATION_MIN]
     return full_scenes[0] if full_scenes else None
 
 
