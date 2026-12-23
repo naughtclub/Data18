@@ -468,10 +468,8 @@ def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
             if dur:
                 candidates.append(dur)
 
-    if not candidates:
-        return None
-    full_scenes = [d for d in candidates if d >= MIN_META_DURATION_MIN]
-    return full_scenes[0] if full_scenes else candidates[0]
+   full_scenes = [d for d in candidates if d >= MIN_META_DURATION_MIN]
+    return full_scenes[0] if full_scenes else None
 
 
 def dedupe_strings(values: list[str]) -> list[str]:
