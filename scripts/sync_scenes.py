@@ -37,7 +37,9 @@ DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "y
 INSPECT_ONLY = os.environ.get("INSPECT_ONLY", "false").strip().lower() in {"1", "true", "yes"}
 INSPECT_SCENE_URL = os.environ.get("INSPECT_SCENE_URL", "").strip()
 VERIFY_IMB = os.environ.get("VERIFY_IMB", "false").strip().lower() in {"1", "true", "yes"}
+FETCH_AJAX_IMB = os.environ.get("FETCH_AJAX_IMB", "true").strip().lower() in {"1", "true", "yes"}
 MAX_IMB_CHECKS = max(1, int(os.environ.get("MAX_IMB_CHECKS", "4")))
+IMB_URL_RE = re.compile(r"(?:https?:)?//imb\.dt18\.com/[^\s\"'<>\\;,)]+", re.IGNORECASE)
 SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "400")))
 MIN_META_DURATION_MIN = max(1, int(os.environ.get("MIN_META_DURATION_MIN", "5")))
 
@@ -581,6 +583,55 @@ def resolve_verified_imb(
                     return alt_url, checks
 
     return None, checks
+
+
+def _split_scene_for_ajax(scene_id: str, html_text: str) -> tuple[str, str]:
+    m_ajax = re.search(
+        r"/sys/media_(?:photos|thumbs|tools)\.php\?[^\"'<>]*\b"
+        r"(?:s=(\d+)&(?:amp;)?(?:scene|sc)=(\d+)|(?:scene|sc)=(\d+)&(?:amp;)?s=(\d+))",
+        html_text,
+        re.IGNORECASE,
+    )
+    if m_ajax:
+        if m_ajax.group(1) and m_ajax.group(2):
+            return m_ajax.group(1), m_ajax.group(2)
+        if m_ajax.group(3) and m_ajax.group(4):
+            return m_ajax.group(4), m_ajax.group(3)
+    if len(scene_id) > 6:
+        return scene_id[:-6], scene_id[-6:]
+    return "0", scene_id
+
+
+def fetch_ajax_imb_urls(
+    scraper: requests.Session,
+    scene_id: str,
+    html_text: str,
+    referer_url: str,
+) -> list[str]:
+    """Fetch Data18's lazy-loaded Primary Image (pic=1401) or Photoset #1 (pic=1001) for imb.dt18.com."""
+    s_prefix, short_id = _split_scene_for_ajax(scene_id, html_text)
+    headers = {
+        "Referer": referer_url,
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    for pic_id in ("1401", "1001"):
+        ajax_url = (
+            f"https://www.data18.com/sys/media_photos.php"
+            f"?s={s_prefix}&scene={short_id}&animate=1&pic={pic_id}&mscene=&screen=1138"
+        )
+        try:
+            res = scraper.get(ajax_url, headers=headers, timeout=REQUEST_TIMEOUT)
+            if res.status_code != 200 or not res.text:
+                continue
+            found = [
+                ("https:" + u if u.startswith("//") else u)
+                for u in IMB_URL_RE.findall(res.text.replace(r"\/", "/"))
+            ]
+            if found:
+                return dedupe_strings(found)
+        except requests.RequestException:
+            return []
+    return []
 
 
 def pick_scene_posters(
@@ -1253,14 +1304,23 @@ def fetch_scene_detail(
         v_poster = (video.get("poster") or "").strip()
         if v_poster:
             page_imgs.append(urljoin(final_url, v_poster))
-    for imb_url in re.findall(
-        r"(?:https?:)?//imb\.dt18\.com/[^\s\"'<>\\;,)]+",
-        html_text.replace(r"\/", "/"),
-        flags=re.IGNORECASE,
-    ):
+    for imb_url in IMB_URL_RE.findall(html_text.replace(r"\/", "/")):
         if imb_url.startswith("//"):
             imb_url = "https:" + imb_url
         page_imgs.append(imb_url)
+
+    id_keys = [scene_id, scene_id[-6:]] if len(scene_id) > 6 else [scene_id]
+    has_initial_imb = any(
+        urlparse(u).netloc.lower() == "imb.dt18.com"
+        and any(re.search(rf"(?<!\d){re.escape(k)}(?!\d)", urlparse(u).path) for k in id_keys)
+        for u in page_imgs
+    )
+    ajax_imb_used = False
+    if FETCH_AJAX_IMB and not has_initial_imb:
+        ajax_imgs = fetch_ajax_imb_urls(scraper, scene_id, html_text, final_url)
+        if ajax_imgs:
+            page_imgs.extend(ajax_imgs)
+            ajax_imb_used = True
 
     poster_url, hd_poster_url, img_debug = pick_scene_posters(
         scraper,
@@ -1328,7 +1388,8 @@ def fetch_scene_detail(
         "scene_media_imgs": [u for u in dedupe_strings(page_imgs) if is_scene_media_url(u)][:6],
         "imb_imgs": img_debug["imb_imgs"],
         "imb_matched": img_debug["imb_matched"],
-        "verified_imb": img_debug["verified_imb"],
+       "verified_imb": img_debug["verified_imb"],
+        "ajax_imb_used": ajax_imb_used,
         "imb_checks": img_debug["imb_checks"],
         "synopsis_source": synopsis_source,
         "synopsis_preview": (synopsis or "")[:160],
