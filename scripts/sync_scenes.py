@@ -144,11 +144,16 @@ LABEL_FIELD_MAP = {
     "pornstars": "cast_names",
 }
 
-INLINE_LABEL_KEYS_RX = "|".join(
-    sorted((re.escape(k) for k in LABEL_FIELD_MAP if k != "date"), key=len, reverse=True)
+INLINE_ORG_KEYS_RX = "|".join(
+    sorted(
+        (re.escape(k) for k in LABEL_FIELD_MAP if k not in {"date", "length", "duration", "runtime", "run time"}),
+        key=len,
+        reverse=True,
+    )
 )
+# Require start-of-node or pipe/bullet delimiter so prefixed words like "Trailer duration:" never match
 INLINE_LABEL_NODE_RE = re.compile(
-    rf"(?:^|[|•·\s\u00a0])({INLINE_LABEL_KEYS_RX})\s*:\s*",
+    rf"(?:^|[|•·])\s*({INLINE_ORG_KEYS_RX})\s*:\s*",
     re.IGNORECASE,
 )
 STOP_LABEL_IN_TEXT_RE = re.compile(
@@ -156,7 +161,7 @@ STOP_LABEL_IN_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 DURATION_INLINE_RE = re.compile(
-    r"(?:^|[|•·\s\u00a0])(?:duration|length|run\s*time)\s*:\s*(.*)$",
+    r"(?:^|[|•·])\s*(?:duration|length|run\s*time)\s*:\s*(.*)$",
     re.IGNORECASE,
 )
 DURATION_CUT_RE = re.compile(
@@ -164,7 +169,7 @@ DURATION_CUT_RE = re.compile(
     re.IGNORECASE,
 )
 DURATION_BODY_RE = re.compile(
-    r"\b(?:length|duration|run\s*time)\s*:\s*"
+    r"(?:^|[|•·])\s*(?:length|duration|run\s*time)\s*:\s*"
     r"(\d{1,2}:\d{2}(?::\d{2})?"
     r"|(?:(?:\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
     r"(?:\d{1,3}\s*(?:minutes?|mins?|min|m)\.?\s*,?\s*)"
@@ -416,8 +421,10 @@ def _clean_duration_head(raw: str) -> str:
 
 
 def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
-    # 1. Text node containing "Duration:" anywhere (handles "Duration: <b>49 min, 20 sec</b>"
-    #    AND inline "Release date: ... | Duration: <b>31:39</b> *" or "| Duration: 31:39 *")
+    candidates: list[int] = []
+
+    # 1. Text node starting with "Duration:" or "| Duration:" (handles
+    #    "Duration: <b>34:49</b> * Membership Site" and "Release date: ... | Duration: <b>31:39</b>")
     for node in soup.find_all(string=DURATION_INLINE_RE):
         if node.parent and node.parent.name in SKIP_TEXT_PARENTS:
             continue
@@ -428,7 +435,8 @@ def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
         if after_same:
             dur = parse_duration_minutes(after_same)
             if dur:
-                return dur
+                candidates.append(dur)
+                continue
         parts: list[str] = []
         for sib in node.next_siblings:
             name = getattr(sib, "name", None)
@@ -445,9 +453,9 @@ def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
         if parts:
             dur = parse_duration_minutes(" ".join(parts))
             if dur:
-                return dur
+                candidates.append(dur)
 
-    # 2. Full <p> / <li> / <td> / <dd> block, matching "Duration:" anywhere inside
+    # 2. Full <p> / <li> / <td> / <dd> block, matching start-of-block or "| Duration:"
     for el in soup.find_all(["p", "li", "td", "dd"]):
         txt = clean_text(el.get_text(" ", strip=True))
         if not txt or len(txt) > 400:
@@ -456,9 +464,12 @@ def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
         if m:
             dur = parse_duration_minutes(m.group(1))
             if dur:
-                return dur
+                candidates.append(dur)
 
-    return None
+    if not candidates:
+        return None
+    full_scenes = [d for d in candidates if d >= MIN_META_DURATION_MIN]
+    return full_scenes[0] if full_scenes else candidates[0]
 
 
 def dedupe_strings(values: list[str]) -> list[str]:
@@ -1019,7 +1030,7 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
             return
         if field == "duration_min":
             dur = parse_duration_minutes(_clean_duration_head(raw_text))
-            if dur:
+            if dur and dur >= MIN_META_DURATION_MIN:
                 found[field] = dur
             return
         val = ""
@@ -1102,8 +1113,7 @@ def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
         sib_links, sib_texts = collect_siblings(tag, stop_on_pipe=True)
         record_values(lbl, sib_links, " ".join(sib_texts))
 
-    # Plain-text inline labels (Data18 renders "| Webserie: <a>Daughter Swap</a>",
-    # "| Webserie: <a>Mommy's Boy</a>", "| Duration: <b>31:39</b>" directly in text nodes)
+    # Plain-text inline org labels ("| Webserie: <a>Daughter Swap</a>", "| Webserie: <a>Mommy's Boy</a>")
     for node in soup.find_all(string=INLINE_LABEL_NODE_RE):
         if node.parent and node.parent.name in SKIP_TEXT_PARENTS:
             continue
@@ -1216,7 +1226,7 @@ def fetch_scene_detail(
         m_dur = DURATION_BODY_RE.search(body_text)
         if m_dur:
             body_dur = parse_duration_minutes(m_dur.group(1))
-            if body_dur:
+            if body_dur and body_dur >= MIN_META_DURATION_MIN:
                 duration_min = body_dur
                 duration_source = "body-text"
 
